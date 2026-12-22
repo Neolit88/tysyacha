@@ -14,6 +14,7 @@ function add(current, values) {
   return deriveGame(current);
 }
 const play = (contractor, bid, points, noTricks) => ({ type: 'play', contractor, bid, points, noTricks });
+const rospis = (contractor, bid) => ({ type: 'rospis', contractor, bid });
 const adjust = adjustments => ({ type: 'adjust', adjustments });
 function atBarrel(rules = {}) {
   const current = game(rules);
@@ -175,20 +176,94 @@ test('явный штраф болтов снимает игрока с бочк
   assert.equal(state.barrels[0], null);
 });
 
-test('роспись списывает заказ и начисляет награду только активным защитникам', () => {
-  const current = createGame([...names, 'Лена'], { rospisReward: 50 });
-  const state = add(current, { type: 'rospis', contractor: 1, bid: 140 });
-  assert.deepEqual(state.scores, [0, -140, 50, 50]);
+test('ровно 555 обнуляет счёт, а при перескоке и −555 очки сохраняются', () => {
+  const current = game();
+  add(current, adjust([455, 550, -565]));
+  const state = add(current, play(0, 100, [100, 10, 10]));
+  assert.deepEqual(state.scores, [0, 560, -555]);
+  assert.deepEqual(state.rows[1].deltas, [-455, 10, 10]);
+  assert.deepEqual(state.rows[1].resets, [0]);
+  assert.ok(state.rows[1].notes.some(note => note.includes('Артём') && note.includes('555')));
+  current.rounds.pop();
+  assert.deepEqual(deriveGame(current).scores, [455, 550, -565]);
+});
+
+test('корректировка до 555 сбрасывает очки до проверки победы', () => {
+  const current = game({ barrelEnabled: false, target: 555 });
+  add(current, adjust([550, 525, 10]));
+  const state = add(current, adjust([5, 30, 0]));
+  assert.deepEqual(state.scores, [0, 0, 10]);
+  assert.deepEqual(state.rows[1].deltas, [-550, -525, 0]);
+  assert.deepEqual(state.rows[1].resets, [0, 1]);
+  assert.equal(state.winner, null);
+});
+
+test('сброс при 555 учитывает итог после штрафа за болты', () => {
+  const current = game({ boltEvery: 1 });
+  add(current, adjust([655, 675, 0]));
+  const state = add(current, play(0, 100, [0, 0, 120], [true, true, false]));
+  assert.deepEqual(state.scores, [435, 0, 120]);
+});
+
+test('роспись заказа 200 списывает 200 и даёт по 100 каждому защитнику', () => {
+  const current = game();
+  assert.equal(Object.hasOwn(current.rules, 'rospisReward'), false);
+  const state = add(current, rospis(1, 200));
+  assert.deepEqual(state.scores, [100, -200, 100]);
+});
+
+test('роспись делит нечётный заказ точно, независимо от округления защиты', () => {
+  const current = game({ rounding: 10 });
+  assert.deepEqual(add(current, rospis(0, 105)).scores, [-105, 52.5, 52.5]);
+  assert.deepEqual(add(current, rospis(0, 115)).scores, [-220, 110, 110]);
+});
+
+test('вчетвером при росписи по половине заказа получают только активные защитники', () => {
+  const current = createGame([...names, 'Лена']);
+  const state = add(current, rospis(1, 140));
+  assert.deepEqual(state.scores, [0, -140, 70, 70]);
   assert.equal(state.dealer, 1);
+});
+
+test('исправление заказа пересчитывает роспись, сброс при 555 и следующие сдачи', () => {
+  const current = game();
+  add(current, adjust([455, 0, 0]));
+  add(current, rospis(1, 200));
+  assert.deepEqual(add(current, play(0, 100, [100, 10, 10])).scores, [100, -190, 110]);
+  current.rounds[1].bid = 180;
+  const state = deriveGame(current);
+  assert.deepEqual(state.rows[1].scores, [545, -180, 90]);
+  assert.deepEqual(state.rows[1].resets, []);
+  assert.deepEqual(state.scores, [645, -170, 100]);
+});
+
+test('старые записи сохраняют прежний счёт, новая роспись применяет оба новых правила', () => {
+  const current = game();
+  current.rules.rospisReward = 50;
+  add(current, adjust([505, 405, 0]));
+  const previous = add(current, rospis(2, 200));
+  assert.deepEqual(previous.scores, [555, 455, -200]);
+  const firstNew = add(current, { ...adjust([0, 0, 5]), scoringVersion: 2 });
+  assert.deepEqual(firstNew.scores, [555, 455, -195]);
+  const state = add(current, { ...rospis(0, 200), scoringVersion: 2 });
+  assert.deepEqual(state.scores, [355, 0, -95]);
+  assert.deepEqual(state.rows[1].scores, previous.scores);
+  assert.deepEqual(deriveGame(JSON.parse(JSON.stringify(current))).scores, state.scores);
 });
 
 test('роспись на бочке расходует попытку и не изменяет серию болтов', () => {
   const current = atBarrel({ boltMode: 'consecutive' });
   add(current, play(1, 100, [0, 100, 10], [true, false, false]));
-  const state = add(current, { type: 'rospis', contractor: 0, bid: 120 });
-  assert.equal(state.scores[0], 880);
+  const state = add(current, rospis(0, 200));
+  assert.deepEqual(state.scores, [880, 200, 110]);
   assert.deepEqual(state.barrels[0], { attempts: 1 });
   assert.equal(state.bolts[0], 1);
+});
+
+test('защитник на бочке сохраняет счёт и при росписи', () => {
+  const state = add(atBarrel(), rospis(2, 200));
+  assert.deepEqual(state.scores, [880, 100, -200]);
+  assert.deepEqual(state.barrels[0], { attempts: 0 });
 });
 
 test('отрицательная корректировка снимает с бочки, достаточная положительная завершает партию', () => {
@@ -272,7 +347,7 @@ test('невалидный заказ, очки, отметки и наруше�
     { points: [100, -1, 20] }, { points: [100, 0.5, 20] }, { points: [100, 0] },
     { points: ['100', 0, 20] },
     { noTricks: [true, false, false] }, { noTricks: [false, 0, false] }, { noTricks: null },
-    { note: 'x'.repeat(201) }, { type: 'unknown' }, { id: '' },
+    { note: 'x'.repeat(201) }, { type: 'unknown' }, { id: '' }, { scoringVersion: 3 },
   ]) assert.ok(validateRound(current, { ...base, ...patch }).length > 0, JSON.stringify(patch));
 });
 
@@ -301,6 +376,7 @@ test('невалидные имена, настройки, типы данных
     { ...valid, rules: { ...valid.rules, barrelAt: 1000 } },
     { ...valid, rules: { ...valid.rules, rounding: 3 } },
     { ...valid, rules: { ...valid.rules, boltEvery: 0 } },
+    { ...valid, rules: { ...valid.rules, rospisReward: -1 } },
     { ...valid, rounds: Array(5001).fill({}) },
     { ...valid, createdAt: 'не дата' },
   ]) assert.ok(validateGame(invalid).length > 0);

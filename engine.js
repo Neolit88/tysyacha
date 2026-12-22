@@ -14,7 +14,6 @@ export const DEFAULT_RULES = Object.freeze({
   boltEvery: 3,
   boltPenalty: 120,
   boltMode: 'cumulative',
-  rospisReward: 60,
 });
 
 const MAX_ROUNDS = 5000;
@@ -38,7 +37,8 @@ function rulesErrors(rules) {
   if (!isInt(rules.boltEvery, 1, 20)) errors.push('Период штрафа за болты должен быть от 1 до 20.');
   if (!isInt(rules.boltPenalty, 0, 1000)) errors.push('Штраф за болты должен быть от 0 до 1000.');
   if (!['cumulative', 'consecutive'].includes(rules.boltMode)) errors.push('Неизвестный режим болтов.');
-  if (!isInt(rules.rospisReward, 0, 400)) errors.push('Очки защитникам при росписи должны быть от 0 до 400.');
+  // Old saves used a fixed reward. Keep their recorded scores when replaying the journal.
+  if (rules.rospisReward !== undefined && !isInt(rules.rospisReward, 0, 400)) errors.push('Очки защитникам при росписи должны быть от 0 до 400.');
   return errors;
 }
 
@@ -70,6 +70,7 @@ function roundShapeErrors(game, round, dealer, usedIds) {
   if (!isRecord(round)) return ['Некорректная запись сдачи.'];
   const errors = [];
   const count = game.players.length;
+  if (round.scoringVersion !== undefined && round.scoringVersion !== 2) errors.push('Неизвестная версия правил сдачи.');
   if (!validId(round.id)) errors.push('Некорректный идентификатор записи.');
   else if (usedIds.has(round.id)) errors.push('Идентификаторы записей не должны повторяться.');
   if (round.note !== undefined && (typeof round.note !== 'string' || round.note.length > 200)) {
@@ -148,6 +149,7 @@ function enterBarrel(game, state, index, notes) {
 
 function applyRound(game, round, state) {
   const { rules, players } = game;
+  const legacy = rules.rospisReward !== undefined && round.scoringVersion !== 2;
   const before = state.scores.slice();
   const notes = [];
   if (round.note) notes.push(round.note);
@@ -195,7 +197,7 @@ function applyRound(game, round, state) {
         }
       } else {
         let delta;
-        if (round.type === 'rospis') delta = isContractor ? -round.bid : rules.rospisReward;
+        if (round.type === 'rospis') delta = isContractor ? -round.bid : (legacy ? rules.rospisReward : round.bid / 2);
         else delta = isContractor ? (fulfilled ? round.bid : -round.bid) : Math.round(round.points[index] / rules.rounding) * rules.rounding;
         state.scores[index] += delta;
         enterBarrel(game, state, index, notes);
@@ -224,6 +226,17 @@ function applyRound(game, round, state) {
     state.dealer = state.roundCount % players.length;
   }
 
+  // Check the final score, including penalties, before determining the winner.
+  const resets = [];
+  if (!legacy) {
+    state.scores.forEach((score, index) => {
+      if (score !== 555 || before[index] === 555) return;
+      state.scores[index] = 0;
+      state.barrels[index] = null;
+      resets.push(index);
+      notes.push(`${players[index]} набирает ровно 555 очков. Счёт сброшен до нуля.`);
+    });
+  }
   const highest = Math.max(...state.scores);
   if (highest >= rules.target) {
     state.winners = state.scores.map((score, index) => score === highest ? index : -1).filter(index => index !== -1);
@@ -237,6 +250,7 @@ function applyRound(game, round, state) {
     scores: state.scores.slice(),
     bolts: state.bolts.slice(),
     barrels: state.barrels.map(barrel => barrel ? { ...barrel } : null),
+    resets,
     notes,
     round: copyRound(round),
   });
