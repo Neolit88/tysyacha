@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru" data-tysyacha-app>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#183e32" />
+    <meta name="description" content="Тысяча — удобный счёт за вашим столом. Записывайте сдачи, настройте домашние правила и продолжайте партию без интернета." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Тысяча" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="stylesheet" href="./styles.css" />
+    <title>Тысяча — счёт за вашим столом</title>
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">К счёту</a>
+    <div class="app-frame">
+      <header class="topbar">
+        <a class="brand" href="#game" aria-label="Тысяча — текущая партия">
+          <span class="brand-mark" aria-hidden="true">♠</span>
+          <span class="brand-word">Тысяча<span class="brand-tagline">Счёт за вашим столом</span></span>
+        </a>
+        <nav class="main-nav" aria-label="Разделы">
+          <button type="button" class="nav-link active" data-view="game" aria-current="page">Партия</button>
+          <button type="button" class="nav-link" data-view="history">История <span id="history-count" class="nav-count" hidden>0</span></button>
+        </nav>
+        <button type="button" class="button button-quiet install-top" data-action="install"><span data-icon="install"></span><span>Установить</span></button>
+      </header>
+      <main id="main" tabindex="-1"></main>
+      <footer class="app-footer">
+        <span id="storage-status"><span data-icon="check-circle"></span>Сохраняется на этом устройстве</span>
+        <button type="button" id="pwa-status" class="footer-button" data-action="install"><span data-icon="wifi"></span>Подготовка офлайн-режима</button>
+      </footer>
+    </div>
+    <div id="update-banner" class="update-banner" hidden><span>Есть новая версия приложения</span><button type="button" data-action="update">Обновить</button></div>
+    <dialog id="modal" aria-labelledby="modal-title"><div id="modal-content"></div></dialog>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <input id="import-file" type="file" accept="application/json,.json" hidden />
+    <noscript><div class="noscript">Для подсчёта очков включите JavaScript в браузере.</div></noscript>
+  </body>
+</html>

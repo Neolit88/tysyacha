@@ -1,0 +1,292 @@
+/**
+ * Scorekeeper for a configurable household variant of Thousand.
+ * All state is rebuilt from the journal; no function mutates its arguments.
+ */
+export const DEFAULT_RULES = Object.freeze({
+  target: 1000,
+  rounding: 5,
+  barrelEnabled: true,
+  barrelAt: 880,
+  barrelAttempts: 3,
+  barrelPenalty: 120,
+  barrelAttemptMode: 'contract',
+  boltsEnabled: true,
+  boltEvery: 3,
+  boltPenalty: 120,
+  boltMode: 'cumulative',
+  rospisReward: 60,
+});
+
+const MAX_ROUNDS = 5000;
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isInt = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+const isIndex = (value, length) => isInt(value, 0, length - 1);
+const validId = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 100;
+
+function rulesErrors(rules) {
+  if (!isRecord(rules)) return ['Не найдены настройки правил.'];
+  const errors = [];
+  if (!isInt(rules.target, 100, 10000)) errors.push('Цель должна быть целым числом от 100 до 10000.');
+  if (![1, 5, 10].includes(rules.rounding)) errors.push('Округление должно быть равно 1, 5 или 10.');
+  if (typeof rules.barrelEnabled !== 'boolean') errors.push('Некорректная настройка бочки.');
+  if (!isInt(rules.barrelAt, 1, 9999)) errors.push('Порог бочки должен быть от 1 до 9999.');
+  if (rules.barrelEnabled && rules.barrelAt >= rules.target) errors.push('Порог бочки должен быть меньше цели.');
+  if (!isInt(rules.barrelAttempts, 1, 20)) errors.push('Количество попыток на бочке должно быть от 1 до 20.');
+  if (!isInt(rules.barrelPenalty, 0, 1000)) errors.push('Штраф за бочку должен быть от 0 до 1000.');
+  if (!['contract', 'everyRound'].includes(rules.barrelAttemptMode)) errors.push('Неизвестный режим попыток на бочке.');
+  if (typeof rules.boltsEnabled !== 'boolean') errors.push('Некорректная настройка болтов.');
+  if (!isInt(rules.boltEvery, 1, 20)) errors.push('Период штрафа за болты должен быть от 1 до 20.');
+  if (!isInt(rules.boltPenalty, 0, 1000)) errors.push('Штраф за болты должен быть от 0 до 1000.');
+  if (!['cumulative', 'consecutive'].includes(rules.boltMode)) errors.push('Неизвестный режим болтов.');
+  if (!isInt(rules.rospisReward, 0, 400)) errors.push('Очки защитникам при росписи должны быть от 0 до 400.');
+  return errors;
+}
+
+function gameShapeErrors(game) {
+  if (!isRecord(game)) return ['Не удалось прочитать партию.'];
+  const errors = [];
+  if (!validId(game.id)) errors.push('Некорректный идентификатор партии.');
+  if (typeof game.createdAt !== 'string' || !Number.isFinite(Date.parse(game.createdAt))) {
+    errors.push('Некорректная дата партии.');
+  }
+  if (!Array.isArray(game.players) || ![3, 4].includes(game.players.length)) {
+    errors.push('В партии должно быть три или четыре игрока.');
+  } else {
+    if (game.players.some(name => typeof name !== 'string' || name.trim().length === 0 || name.length > 24)) {
+      errors.push('Имя каждого игрока должно содержать от 1 до 24 символов.');
+    } else {
+      const uniqueNames = new Set(game.players.map(name => name.trim().normalize('NFKC').toLocaleLowerCase('ru')));
+      if (uniqueNames.size !== game.players.length) errors.push('Имена игроков должны отличаться.');
+    }
+  }
+  errors.push(...rulesErrors(game.rules));
+  if (!Array.isArray(game.rounds) || game.rounds.length > MAX_ROUNDS) {
+    errors.push(`В журнале может быть не более ${MAX_ROUNDS} записей.`);
+  }
+  return errors;
+}
+
+function roundShapeErrors(game, round, dealer, usedIds) {
+  if (!isRecord(round)) return ['Некорректная запись сдачи.'];
+  const errors = [];
+  const count = game.players.length;
+  if (!validId(round.id)) errors.push('Некорректный идентификатор записи.');
+  else if (usedIds.has(round.id)) errors.push('Идентификаторы записей не должны повторяться.');
+  if (round.note !== undefined && (typeof round.note !== 'string' || round.note.length > 200)) {
+    errors.push('Комментарий должен содержать не более 200 символов.');
+  }
+  if (!['play', 'rospis', 'adjust'].includes(round.type)) {
+    errors.push('Неизвестный тип записи.');
+    return errors;
+  }
+  if (round.type === 'adjust') {
+    if (!Array.isArray(round.adjustments) || round.adjustments.length !== count ||
+      round.adjustments.some(value => !isInt(value, -1000, 1000))) {
+      errors.push('Для каждого игрока укажите целую корректировку от −1000 до 1000.');
+    }
+    return errors;
+  }
+  if (!isIndex(round.dealer, count) || round.dealer !== dealer) {
+    errors.push('Сдающий не соответствует очереди в партии.');
+  }
+  if (!isIndex(round.contractor, count)) errors.push('Выберите игрока, который сделал заказ.');
+  else if (count === 4 && round.contractor === dealer) errors.push('При игре вчетвером сдающий пропускает сдачу и не может заказывать.');
+  if (!isInt(round.bid, 100, 400) || round.bid % 5 !== 0) {
+    errors.push('Заказ должен быть от 100 до 400 с шагом 5.');
+  }
+  if (round.type === 'play') {
+    if (!Array.isArray(round.points) || round.points.length !== count ||
+      round.points.some(value => !isInt(value, 0, 400))) {
+      errors.push('Для каждого игрока укажите целые очки от 0 до 400.');
+    } else if (round.points.reduce((sum, value) => sum + value, 0) > 400) {
+      errors.push('Сумма очков за сдачу вместе с объявленными марьяжами не может превышать 400.');
+    }
+    const flags = round.noTricks === undefined ? Array(count).fill(false) : round.noTricks;
+    if (!Array.isArray(flags) || flags.length !== count || flags.some(value => typeof value !== 'boolean')) {
+      errors.push('Некорректные отметки «Без взяток».');
+    } else if (Array.isArray(round.points) && round.points.length === count) {
+      flags.forEach((flag, index) => {
+        if (flag && round.points[index] !== 0) errors.push(`У ${game.players[index]} есть очки: отметка «Без взяток» невозможна.`);
+      });
+    }
+    if (count === 4) {
+      if (Array.isArray(round.points) && round.points[dealer] !== 0) errors.push('У пропускающего сдающего должно быть 0 очков.');
+      if (Array.isArray(flags) && flags[dealer]) errors.push('Пропускающему сдающему болт не начисляется.');
+    }
+  }
+  return errors;
+}
+
+function initialState(count) {
+  return {
+    scores: Array(count).fill(0),
+    bolts: Array(count).fill(0),
+    barrels: Array(count).fill(null),
+    rows: [],
+    winner: null,
+    winners: [],
+    dealer: 0,
+    roundCount: 0,
+  };
+}
+
+function copyRound(round) {
+  const copy = { ...round };
+  for (const key of ['points', 'noTricks', 'adjustments']) {
+    if (Array.isArray(round[key])) copy[key] = round[key].slice();
+  }
+  return copy;
+}
+
+function enterBarrel(game, state, index, notes) {
+  if (game.rules.barrelEnabled && state.barrels[index] === null && state.scores[index] >= game.rules.barrelAt) {
+    state.scores[index] = game.rules.barrelAt;
+    state.barrels[index] = { attempts: 0 };
+    notes.push(`${game.players[index]}: бочка, ${game.rules.barrelAt} очков.`);
+  }
+}
+
+function applyRound(game, round, state) {
+  const { rules, players } = game;
+  const before = state.scores.slice();
+  const notes = [];
+  if (round.note) notes.push(round.note);
+  const isSittingOut = index => players.length === 4 && index === state.dealer;
+
+  if (round.type === 'adjust') {
+    round.adjustments.forEach((delta, index) => {
+      if (delta === 0) return;
+      const wasOnBarrel = state.barrels[index] !== null;
+      state.scores[index] += delta;
+      if (wasOnBarrel) {
+        if (state.scores[index] < rules.barrelAt) {
+          state.barrels[index] = null;
+          notes.push(`${players[index]}: корректировка снимает с бочки.`);
+        } else if (state.scores[index] >= rules.target) {
+          state.barrels[index] = null;
+        } else {
+          state.scores[index] = rules.barrelAt;
+          notes.push(`${players[index]}: счёт остаётся на бочке.`);
+        }
+      } else {
+        enterBarrel(game, state, index, notes);
+      }
+    });
+  } else {
+    const fulfilled = round.type === 'play' && round.points[round.contractor] >= round.bid;
+    players.forEach((name, index) => {
+      if (isSittingOut(index)) return;
+      const isContractor = index === round.contractor;
+      const barrel = state.barrels[index];
+      if (barrel !== null) {
+        if (isContractor && fulfilled && state.scores[index] + round.bid >= rules.target) {
+          state.scores[index] += round.bid;
+          state.barrels[index] = null;
+          notes.push(`${name}: заказ выполнен, выход с бочки.`);
+        } else if (rules.barrelAttemptMode === 'everyRound' || isContractor) {
+          barrel.attempts += 1;
+          if (barrel.attempts >= rules.barrelAttempts) {
+            state.scores[index] = rules.barrelAt - rules.barrelPenalty;
+            state.barrels[index] = null;
+            notes.push(`${name}: ${rules.barrelAttempts} попытки на бочке исчерпаны, −${rules.barrelPenalty}.`);
+          } else {
+            notes.push(`${name}: попытка на бочке ${barrel.attempts} из ${rules.barrelAttempts}.`);
+          }
+        }
+      } else {
+        let delta;
+        if (round.type === 'rospis') delta = isContractor ? -round.bid : rules.rospisReward;
+        else delta = isContractor ? (fulfilled ? round.bid : -round.bid) : Math.round(round.points[index] / rules.rounding) * rules.rounding;
+        state.scores[index] += delta;
+        enterBarrel(game, state, index, notes);
+      }
+
+      if (round.type === 'play' && rules.boltsEnabled) {
+        if (round.noTricks?.[index]) {
+          state.bolts[index] += 1;
+          if (state.bolts[index] >= rules.boltEvery) {
+            state.bolts[index] = 0;
+            state.scores[index] -= rules.boltPenalty;
+            notes.push(`${name}: штраф за ${rules.boltEvery} болта, −${rules.boltPenalty}.`);
+            if (state.barrels[index] !== null && state.scores[index] < rules.barrelAt) {
+              state.barrels[index] = null;
+              notes.push(`${name}: штраф снимает с бочки.`);
+            }
+          } else {
+            notes.push(`${name}: болт ${state.bolts[index]} из ${rules.boltEvery}.`);
+          }
+        } else if (rules.boltMode === 'consecutive') {
+          state.bolts[index] = 0;
+        }
+      }
+    });
+    state.roundCount += 1;
+    state.dealer = state.roundCount % players.length;
+  }
+
+  const highest = Math.max(...state.scores);
+  if (highest >= rules.target) {
+    state.winners = state.scores.map((score, index) => score === highest ? index : -1).filter(index => index !== -1);
+    state.winner = round.type !== 'adjust' && state.winners.includes(round.contractor) ? round.contractor : state.winners[0];
+  }
+  state.rows.push({
+    id: round.id,
+    index: state.rows.length + 1,
+    type: round.type,
+    deltas: state.scores.map((score, index) => score - before[index]),
+    scores: state.scores.slice(),
+    bolts: state.bolts.slice(),
+    barrels: state.barrels.map(barrel => barrel ? { ...barrel } : null),
+    notes,
+    round: copyRound(round),
+  });
+}
+
+function replay(game) {
+  const errors = gameShapeErrors(game);
+  if (errors.length) return { errors, state: null };
+  const state = initialState(game.players.length);
+  const usedIds = new Set();
+  for (const [index, round] of game.rounds.entries()) {
+    if (state.winner !== null) {
+      return { errors: [`Запись ${index + 1}: после завершения партии нельзя добавлять новые записи.`], state };
+    }
+    const roundErrors = roundShapeErrors(game, round, state.dealer, usedIds);
+    if (roundErrors.length) return { errors: roundErrors.map(error => `Запись ${index + 1}: ${error}`), state };
+    usedIds.add(round.id);
+    applyRound(game, round, state);
+  }
+  return { errors: [], state, usedIds };
+}
+
+export function createGame(names, rules = {}) {
+  const game = {
+    id: globalThis.crypto?.randomUUID?.() ?? `game-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    createdAt: new Date().toISOString(),
+    players: Array.isArray(names) ? names.map(name => typeof name === 'string' ? name.trim() : name) : names,
+    rules: { ...DEFAULT_RULES, ...(isRecord(rules) ? rules : {}) },
+    rounds: [],
+  };
+  const errors = gameShapeErrors(game);
+  if (!isRecord(rules)) errors.push('Настройки правил должны быть объектом.');
+  if (errors.length) throw new Error(errors.join('\n'));
+  return game;
+}
+
+export function deriveGame(game) {
+  const { errors, state } = replay(game);
+  if (errors.length) throw new Error(errors.join('\n'));
+  return state;
+}
+
+export function validateRound(game, round) {
+  const { errors, state, usedIds } = replay(game);
+  if (errors.length) return errors;
+  if (state.winner !== null) return ['Партия уже завершена. Отмените последнюю запись, чтобы исправить результат.'];
+  if (game.rounds.length >= MAX_ROUNDS) return [`В журнале может быть не более ${MAX_ROUNDS} записей.`];
+  return roundShapeErrors(game, round, state.dealer, usedIds);
+}
+
+export function validateGame(game) {
+  return replay(game).errors;
+}

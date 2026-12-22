@@ -1,0 +1,326 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DEFAULT_RULES, createGame, deriveGame, validateGame, validateRound } from './engine.js';
+
+let sequence = 0;
+const names = ['Артём', 'Миша', 'Саша'];
+const game = rules => createGame(names, rules);
+function add(current, values) {
+  const state = deriveGame(current);
+  const round = { id: `round-${++sequence}`, dealer: state.dealer, ...values };
+  const errors = validateRound(current, round);
+  assert.deepEqual(errors, [], errors.join('; '));
+  current.rounds.push(round);
+  return deriveGame(current);
+}
+const play = (contractor, bid, points, noTricks) => ({ type: 'play', contractor, bid, points, noTricks });
+const adjust = adjustments => ({ type: 'adjust', adjustments });
+function atBarrel(rules = {}) {
+  const current = game(rules);
+  add(current, adjust([880, 0, 0]));
+  return current;
+}
+
+test('создание партии нормализует имена и независимо копирует настройки', () => {
+  const inputNames = [' Артём ', 'Миша', 'Саша'];
+  const settings = { rounding: 1 };
+  const current = createGame(inputNames, settings);
+  assert.deepEqual(current.players, names);
+  assert.equal(current.rules.rounding, 1);
+  inputNames[0] = 'Изменено';
+  settings.rounding = 10;
+  assert.equal(current.players[0], 'Артём');
+  assert.equal(current.rules.rounding, 1);
+  assert.equal(DEFAULT_RULES.rounding, 5);
+  assert.deepEqual(validateGame(current), []);
+});
+
+test('выполненный заказ начисляется целиком, защита округляется до ближайших пяти', () => {
+  const state = add(game(), play(0, 120, [125, 47, 18]));
+  assert.deepEqual(state.scores, [120, 45, 20]);
+  assert.deepEqual(state.rows[0].deltas, [120, 45, 20]);
+  assert.equal(state.dealer, 1);
+  assert.equal(state.roundCount, 1);
+});
+
+test('проверка заказа использует исходные очки, а не округлённые', () => {
+  const state = add(game(), play(0, 150, [148, 28, 67]));
+  assert.deepEqual(state.scores, [-150, 30, 65]);
+});
+
+test('точное выполнение заказа и отключение округления', () => {
+  const state = add(game({ rounding: 1 }), play(0, 120, [120, 47, 18]));
+  assert.deepEqual(state.scores, [120, 47, 18]);
+  const tens = add(game({ rounding: 10 }), play(0, 120, [120, 45, 14]));
+  assert.deepEqual(tens.scores, [120, 50, 10]);
+});
+
+test('нулевые очки без явной отметки не превращаются в болт', () => {
+  const state = add(game(), play(0, 100, [100, 0, 20]));
+  assert.deepEqual(state.bolts, [0, 0, 0]);
+});
+
+test('каждый третий явный болт даёт штраф и начинает новый счёт болтов', () => {
+  const current = game();
+  for (let index = 0; index < 3; index++) add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  const state = deriveGame(current);
+  assert.deepEqual(state.scores, [300, -120, 60]);
+  assert.deepEqual(state.bolts, [0, 0, 0]);
+  assert.ok(state.rows[2].notes.some(note => note.includes('штраф')));
+});
+
+test('накопительные болты сохраняются между сдачами со взятками', () => {
+  const current = game();
+  add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  add(current, play(0, 100, [100, 1, 20]));
+  const state = add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  assert.equal(state.bolts[1], 2);
+});
+
+test('последовательные болты обнуляются сдачей без отметки', () => {
+  const current = game({ boltMode: 'consecutive' });
+  add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  add(current, play(0, 100, [100, 1, 20]));
+  const state = add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  assert.equal(state.bolts[1], 1);
+});
+
+test('отключённые болты не начисляют штрафы', () => {
+  const current = game({ boltsEnabled: false, boltEvery: 1 });
+  const state = add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  assert.equal(state.scores[1], 0);
+  assert.equal(state.bolts[1], 0);
+});
+
+test('вчетвером сдающий сидит вне сдачи, очередь учитывает только игровые записи', () => {
+  const current = createGame([...names, 'Лена']);
+  add(current, adjust([0, 10, 0, 0]));
+  assert.equal(deriveGame(current).dealer, 0);
+  const state = add(current, play(1, 100, [0, 100, 10, 20]));
+  assert.deepEqual(state.scores, [0, 110, 10, 20]);
+  assert.equal(state.dealer, 1);
+  add(current, adjust([0, 0, -5, 0]));
+  assert.equal(deriveGame(current).dealer, 1);
+});
+
+test('пропуск сдачи не сбрасывает последовательные болты сдающего', () => {
+  const current = createGame([...names, 'Лена'], { boltMode: 'consecutive' });
+  add(current, play(2, 100, [0, 0, 100, 20], [false, true, false, false]));
+  const state = add(current, play(2, 100, [20, 0, 100, 20]));
+  assert.equal(state.bolts[1], 1);
+});
+
+test('пересечение порога фиксирует счёт на бочке', () => {
+  const current = game();
+  add(current, adjust([870, 0, 0]));
+  const state = add(current, play(0, 100, [100, 10, 10]));
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 0 });
+  assert.equal(state.winner, null);
+});
+
+test('порог бочки нельзя перескочить даже при достаточном разовом начислении', () => {
+  const state = add(game(), adjust([1000, 0, 0]));
+  assert.equal(state.scores[0], 880);
+  assert.equal(state.winner, null);
+});
+
+test('с бочки выигрывает выполненный заказ, достигающий цели', () => {
+  const current = atBarrel();
+  const state = add(current, play(0, 120, [120, 10, 10]));
+  assert.equal(state.scores[0], 1000);
+  assert.equal(state.winner, 0);
+  assert.equal(state.barrels[0], null);
+});
+
+test('недостаточный даже выполненный заказ считается неудачной попыткой на бочке', () => {
+  const current = atBarrel();
+  const state = add(current, play(0, 100, [100, 10, 10]));
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 1 });
+});
+
+test('первые провалы заказа на бочке не списывают заказ, третий даёт штраф бочки', () => {
+  const current = atBarrel();
+  const first = add(current, play(0, 300, [100, 10, 10]));
+  assert.equal(first.scores[0], 880);
+  add(current, play(0, 300, [100, 10, 10]));
+  const state = add(current, play(0, 300, [100, 10, 10]));
+  assert.equal(state.scores[0], 760);
+  assert.equal(state.barrels[0], null);
+  assert.equal(state.rows.at(-1).deltas[0], -120);
+});
+
+test('в режиме заказов защита на бочке не начисляет очки и не расходует попытку', () => {
+  const current = atBarrel();
+  const state = add(current, play(1, 100, [200, 100, 10]));
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 0 });
+});
+
+test('режим всех сдач расходует попытку у защитника, но не у пропускающего сдающего', () => {
+  const current = atBarrel({ barrelAttemptMode: 'everyRound' });
+  const state = add(current, play(1, 100, [20, 100, 10]));
+  assert.deepEqual(state.barrels[0], { attempts: 1 });
+  const four = createGame([...names, 'Лена'], { barrelAttemptMode: 'everyRound' });
+  add(four, adjust([880, 0, 0, 0]));
+  const sitting = add(four, play(1, 100, [0, 100, 10, 20]));
+  assert.deepEqual(sitting.barrels[0], { attempts: 0 });
+});
+
+test('явный штраф болтов снимает игрока с бочки', () => {
+  const current = atBarrel({ boltEvery: 1 });
+  const state = add(current, play(1, 100, [0, 100, 20], [true, false, false]));
+  assert.equal(state.scores[0], 760);
+  assert.equal(state.barrels[0], null);
+});
+
+test('роспись списывает заказ и начисляет награду только активным защитникам', () => {
+  const current = createGame([...names, 'Лена'], { rospisReward: 50 });
+  const state = add(current, { type: 'rospis', contractor: 1, bid: 140 });
+  assert.deepEqual(state.scores, [0, -140, 50, 50]);
+  assert.equal(state.dealer, 1);
+});
+
+test('роспись на бочке расходует попытку и не изменяет серию болтов', () => {
+  const current = atBarrel({ boltMode: 'consecutive' });
+  add(current, play(1, 100, [0, 100, 10], [true, false, false]));
+  const state = add(current, { type: 'rospis', contractor: 0, bid: 120 });
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 1 });
+  assert.equal(state.bolts[0], 1);
+});
+
+test('отрицательная корректировка снимает с бочки, достаточная положительная завершает партию', () => {
+  const current = atBarrel();
+  let state = add(current, adjust([-10, 0, 0]));
+  assert.equal(state.scores[0], 870);
+  assert.equal(state.barrels[0], null);
+  state = add(current, adjust([10, 0, 0]));
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 0 });
+  state = add(current, adjust([120, 0, 0]));
+  assert.equal(state.winner, 0);
+});
+
+test('положительная корректировка меньше остатка до цели не сдвигает счёт на бочке', () => {
+  const current = atBarrel();
+  const state = add(current, adjust([20, 0, 0]));
+  assert.equal(state.scores[0], 880);
+  assert.deepEqual(state.barrels[0], { attempts: 0 });
+});
+
+test('с отключённой бочкой победа определяется итоговым счётом', () => {
+  const current = game({ barrelEnabled: false });
+  add(current, adjust([950, 970, 0]));
+  const state = add(current, play(0, 100, [100, 100, 0]));
+  assert.equal(state.winner, 1);
+  assert.deepEqual(state.scores, [1050, 1070, 0]);
+});
+
+test('при ничьей результат содержит всех лидеров, представителем служит заказчик', () => {
+  const current = game({ barrelEnabled: false });
+  add(current, adjust([950, 950, 0]));
+  const state = add(current, play(1, 100, [100, 100, 0]));
+  assert.deepEqual(state.winners, [0, 1]);
+  assert.equal(state.winner, 1);
+});
+
+test('лишнее поле заказчика в корректировке не влияет на представителя ничьей', () => {
+  const state = add(game({ barrelEnabled: false }), { ...adjust([1000, 1000, 0]), contractor: 1 });
+  assert.deepEqual(state.winners, [0, 1]);
+  assert.equal(state.winner, 0);
+});
+
+test('deriveGame не мутирует журнал и не отдаёт наружу общие массивы', () => {
+  const current = atBarrel();
+  add(current, play(0, 120, [100, 10, 10]));
+  const before = JSON.stringify(current);
+  Object.freeze(current.players);
+  Object.freeze(current.rules);
+  for (const round of current.rounds) {
+    if (round.points) Object.freeze(round.points);
+    if (round.adjustments) Object.freeze(round.adjustments);
+    Object.freeze(round);
+  }
+  Object.freeze(current.rounds);
+  Object.freeze(current);
+  const state = deriveGame(current);
+  state.rows[0].round.adjustments[0] = 99;
+  state.rows[1].barrels[0].attempts = 99;
+  assert.equal(JSON.stringify(current), before);
+  assert.deepEqual(deriveGame(current).barrels[0], { attempts: 1 });
+});
+
+test('отмена записи полностью восстанавливает счёт, болты и очередь', () => {
+  const current = game({ boltEvery: 1 });
+  add(current, play(0, 100, [100, 0, 20], [false, true, false]));
+  current.rounds.pop();
+  const state = deriveGame(current);
+  assert.deepEqual(state.scores, [0, 0, 0]);
+  assert.deepEqual(state.bolts, [0, 0, 0]);
+  assert.equal(state.dealer, 0);
+  assert.equal(state.rows.length, 0);
+});
+
+test('невалидный заказ, очки, отметки и нарушенная очередь отклоняются', () => {
+  const current = game();
+  const base = { id: 'check', dealer: 0, ...play(0, 100, [100, 0, 20]) };
+  for (const patch of [
+    { bid: 99 }, { bid: 101 }, { bid: 405 }, { contractor: 3 }, { dealer: 1 },
+    { bid: '100' }, { contractor: '0' }, { dealer: '0' },
+    { points: [100, -1, 20] }, { points: [100, 0.5, 20] }, { points: [100, 0] },
+    { points: ['100', 0, 20] },
+    { noTricks: [true, false, false] }, { noTricks: [false, 0, false] }, { noTricks: null },
+    { note: 'x'.repeat(201) }, { type: 'unknown' }, { id: '' },
+  ]) assert.ok(validateRound(current, { ...base, ...patch }).length > 0, JSON.stringify(patch));
+});
+
+test('очки с марьяжами могут в сумме достигать 400, превышение отклоняется', () => {
+  const current = game();
+  const base = { id: 'maximum', dealer: 0, ...play(0, 200, [200, 100, 100]) };
+  assert.deepEqual(validateRound(current, base), []);
+  assert.ok(validateRound(current, { ...base, points: [201, 100, 100] }).some(error => error.includes('400')));
+  // Не требуем ровно 120: введённые очки могут включать объявления.
+  assert.deepEqual(validateRound(current, { ...base, bid: 100, points: [100, 60, 40] }), []);
+});
+
+test('сдающему вчетвером запрещено заказывать, получать очки или болт', () => {
+  const current = createGame([...names, 'Лена']);
+  const base = { id: 'check', dealer: 0, ...play(1, 100, [0, 100, 10, 20]) };
+  assert.ok(validateRound(current, { ...base, contractor: 0 }).length);
+  assert.ok(validateRound(current, { ...base, points: [5, 100, 10, 20] }).length);
+  assert.ok(validateRound(current, { ...base, noTricks: [true, false, false, false] }).length);
+});
+
+test('невалидные имена, настройки, типы данных и большие журналы не импортируются', () => {
+  const valid = game();
+  for (const invalid of [
+    null, [], {}, { ...valid, players: ['А', 'А', 'Б'] },
+    { ...valid, players: ['А', 'а', 'Б'] }, { ...valid, players: ['А', 'Б'] },
+    { ...valid, rules: { ...valid.rules, barrelAt: 1000 } },
+    { ...valid, rules: { ...valid.rules, rounding: 3 } },
+    { ...valid, rules: { ...valid.rules, boltEvery: 0 } },
+    { ...valid, rounds: Array(5001).fill({}) },
+    { ...valid, createdAt: 'не дата' },
+  ]) assert.ok(validateGame(invalid).length > 0);
+  assert.throws(() => createGame(['А', 'а', 'Б']));
+  assert.throws(() => createGame(names, null));
+});
+
+test('дублирующиеся идентификаторы записей отклоняются', () => {
+  const current = game();
+  add(current, play(0, 100, [100, 10, 10]));
+  const duplicate = { ...current.rounds[0], dealer: 1 };
+  assert.ok(validateRound(current, duplicate).some(error => error.includes('повтор')));
+});
+
+test('после победы нельзя добавлять и импортировать новые записи', () => {
+  const current = atBarrel();
+  add(current, play(0, 120, [120, 10, 10]));
+  const next = { id: 'after-win', ...adjust([1, 0, 0]) };
+  assert.ok(validateRound(current, next).length);
+  current.rounds.push(next);
+  assert.ok(validateGame(current).some(error => error.includes('завершения')));
+  assert.throws(() => deriveGame(current), /завершения/);
+});
