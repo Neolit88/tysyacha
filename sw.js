@@ -2,7 +2,7 @@
  * One complete, versioned app shell. Local scores are never sent here.
  * Increment VERSION whenever shipping changed app files.
  */
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const SCOPE = new URL('./', self.location.href);
 // Separate projects on the same origin must never remove each other's caches.
 const CACHE_PREFIX = `tysyacha-shell-${encodeURIComponent(SCOPE.pathname)}-`;

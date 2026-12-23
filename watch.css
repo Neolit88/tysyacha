@@ -1,0 +1,122 @@
+/* Viewer-only controls stay outside the live region during score updates. */
+.watch-frame .page-heading { flex-wrap: wrap; gap: 12px; }
+.watch-title { flex: 1 1 260px; }
+.watch-title .subtitle { max-width: none; }
+#display-controls { display: flex; gap: 8px; }
+#display-controls .button { min-height: 44px; padding: 9px 14px; font-size: .9rem; }
+#display-controls [aria-pressed=false] .on,
+#display-controls [aria-pressed=true] .off { display: none; }
+#display-controls [aria-pressed=true] {
+  color: var(--green);
+  border-color: #9fbf63;
+  background: var(--lime);
+}
+#display-message:not(:empty) {
+  color: #774a13;
+  background: #fff3d8;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: .875rem;
+  margin-bottom: 12px;
+}
+@media (max-width: 720px) {
+  .watch-frame .page-heading { margin-bottom: 16px; }
+  #display-controls { width: 100%; gap: 6px; }
+  #display-controls .button { flex: 1; padding-inline: 5px; font-size: .825rem; gap: 5px; }
+}
+@media (max-width: 359px) {
+  #display-controls .button { font-size: .75rem; }
+  #display-controls .icon { width: 15px; }
+}
+
+/* The same board fills the visible area when native fullscreen is unavailable. */
+.board-focus, .board-focus body { background: var(--green); }
+.board-focus .watch-frame {
+  max-width: none;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right))
+           max(6px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+}
+.board-focus .topbar, .board-focus h1, .board-focus .eyebrow,
+.board-focus .ledger, .board-focus .score-unit { display: none; }
+.board-focus .watch-frame, .board-focus #main, .board-focus #board, .board-focus .scoreboard {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+.board-focus #main { padding-top: 0; }
+.board-focus .page-heading { margin: 0 0 5px; gap: 6px; align-items: center; }
+.board-focus #connection { margin: 0; font-size: .875rem; color: #ffe4a8; }
+.board-focus #connection[data-state=live] { color: #cde7ce; }
+.board-focus #display-controls .button[aria-pressed=false] {
+  color: white;
+  background: #ffffff10;
+  border-color: #ffffff4d;
+}
+.board-focus #display-message:not(:empty) { font-size: .8rem; padding: 4px 10px; margin: 0; }
+.board-focus .scoreboard { border-radius: 0; box-shadow: none; overflow: visible; }
+.board-focus .scoreboard::after { display: none; }
+.board-focus .scoreboard-top, .board-focus .scoreboard-bottom {
+  padding: 8px 4px;
+  gap: 4px 10px;
+  font-size: clamp(.85rem, 2vmin, 1.4rem);
+}
+.board-focus .scoreboard-bottom > span:first-child { flex-basis: auto; }
+.board-focus .players-grid {
+  flex: 1;
+  padding: 4px 0 10px;
+  gap: clamp(6px, 1.25vmin, 18px);
+}
+.board-focus .players-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.board-focus .players-grid .player-card {
+  container-type: inline-size;
+  padding: clamp(10px, 2.5vmin, 32px);
+  justify-content: space-around;
+}
+.board-focus .player-top { gap: 6px; }
+.board-focus .player-name, .board-focus .player-suit { font-size: clamp(1rem, 3.8vmin, 2.75rem); }
+.board-focus .player-card .player-score {
+  font-size: min(12vw, 29vh);
+  font-size: min(48cqw, 29dvh);
+  line-height: 1.1;
+  margin: auto 0;
+  letter-spacing: -.05em;
+}
+.board-focus .player-card .player-score.score-long { font-size: 5vw; font-size: min(25cqw, 23dvh); }
+.board-focus .player-card .player-score.score-verylong { font-size: 3vw; font-size: min(15cqw, 17dvh); }
+.board-focus .player-meta, .board-focus .player-delta,
+.board-focus .player-meta .bolt-reset { font-size: clamp(.8rem, 2.6vmin, 2rem); margin: 0; }
+.board-focus .bolt-dot { width: .55em; height: .55em; }
+.board-focus .player-card .progress-track { margin-top: 10px; }
+@media (max-width: 720px), (max-height: 500px) {
+  .board-focus .watch-title:has([data-state=live]) { display: none; }
+  .board-focus .page-heading { justify-content: center; }
+  .board-focus .scoreboard-top, .board-focus .scoreboard-bottom { font-size: .8rem; padding-block: 4px; }
+  .board-focus .players-grid { padding-bottom: 5px; }
+}
+@media (orientation: portrait) {
+  .board-focus .players-grid, .board-focus .players-grid.four {
+    grid-template-columns: minmax(0,1fr);
+    grid-auto-rows: 1fr;
+  }
+  .board-focus .players-grid .player-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: 1fr 1fr auto;
+    gap: 4px;
+    padding: clamp(12px, 3.5vw, 32px);
+  }
+  .board-focus .player-top { align-self: end; flex-direction: row-reverse; justify-content: flex-end; }
+  .board-focus .player-card .player-score { grid-area: 1 / 2 / 3; text-align: right; font-size: min(24cqw, 13dvh); }
+  .board-focus .player-card .player-score.score-long { font-size: min(12.5cqw, 11dvh); }
+  .board-focus .player-card .player-score.score-verylong { font-size: min(7.5cqw, 9dvh); }
+  .board-focus .player-card .progress-track { grid-column: 1 / -1; margin-top: 4px; }
+  .board-focus .player-name, .board-focus .player-suit { font-size: clamp(1.1rem, 5vw, 2.6rem); }
+  .board-focus .player-meta, .board-focus .player-delta { font-size: clamp(.8rem, 3.6vw, 1.75rem); }
+}
+@media (orientation: portrait) and (max-height: 700px) {
+  .board-focus .players-grid .player-card { padding: 8px 10px; gap: 1px; }
+  .board-focus .player-meta { gap: 0 6px; }
+  .board-focus .player-card .progress-track { margin-top: 1px; }
+}
