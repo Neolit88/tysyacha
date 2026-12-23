@@ -89,6 +89,10 @@ function roundShapeErrors(game, round, dealer, usedIds) {
       round.adjustments.some(value => !isInt(value, -1000, 1000))) {
       errors.push('Для каждого игрока укажите целую корректировку от −1000 до 1000.');
     }
+    if (round.adjustBolts !== undefined && (!Array.isArray(round.adjustBolts) || round.adjustBolts.length !== count ||
+      round.adjustBolts.some((flag, i) => typeof flag !== 'boolean' || (flag && round.adjustments?.[i] !== 0)))) {
+      errors.push('Болт в корректировке можно поставить только вместо нуля.');
+    }
     return errors;
   }
   if (!isIndex(round.dealer, count) || round.dealer !== dealer) {
@@ -139,7 +143,7 @@ function initialState(count) {
 
 function copyRound(round) {
   const copy = { ...round };
-  for (const key of ['points', 'noTricks', 'adjustments']) {
+  for (const key of ['points', 'noTricks', 'adjustments', 'adjustBolts']) {
     if (Array.isArray(round[key])) copy[key] = round[key].slice();
   }
   return copy;
@@ -206,9 +210,37 @@ function applyRound(game, round, state) {
   if (round.note) notes.push(round.note);
   const isSittingOut = index => players.length === 4 && index === state.dealer;
 
+  function awardBolt(index) {
+    const name = players[index];
+    const reasons = events[index];
+    const count = ++state.bolts[index];
+    const amount = manualBolts ? game.legacyBoltPenalty ?? rules.boltPenalty : rules.boltPenalty;
+    const penalty = count >= rules.boltEvery ? amount : null;
+    boltEvents[index] = { count, penalty };
+    if (penalty !== null) {
+      state.bolts[index] = 0;
+      state.scores[index] -= penalty;
+      notes.push(`${name}: болт ${count} из ${rules.boltEvery}, штраф −${penalty}. Счётчик обнулён.`);
+      if (state.barrels[index] !== null && state.scores[index] < rules.barrelAt) {
+        const number = state.barrelNumbers[index];
+        const turn = round.type === 'adjust' ? state.barrels[index].attempts + 1 : Math.max(1, state.barrels[index].attempts);
+        reasons.push(['fine', number, turn]);
+        state.barrelFalls[index]++;
+        if (modern && number === 3) reasons.push(['zero', number, turn]);
+        state.barrels[index] = null;
+      }
+    } else {
+      notes.push(`${name}: болт ${count} из ${rules.boltEvery}.`);
+    }
+  }
+
   if (round.type === 'adjust') {
     round.adjustments.forEach((delta, index) => {
-      if (delta === 0) return;
+      // Old corrections used zero in all untouched fields. Only explicit flags are bolts.
+      if (delta === 0) {
+        if (rules.boltsEnabled && round.adjustBolts?.[index]) awardBolt(index);
+        return;
+      }
       events[index].push(['adjust', delta]);
       const barrel = state.barrels[index];
       state.scores[index] += delta;
@@ -228,7 +260,7 @@ function applyRound(game, round, state) {
     });
   } else {
     const fulfilled = round.type === 'play' && round.points[round.contractor] >= round.bid;
-    players.forEach((name, index) => {
+    players.forEach((_, index) => {
       if (isSittingOut(index)) return;
       const isContractor = index === round.contractor;
       const reasons = events[index];
@@ -253,37 +285,21 @@ function applyRound(game, round, state) {
       if (round.type === 'play' && rules.boltsEnabled) {
         // Check raw points. Rounding, the barrel and penalties can all produce zero deltas.
         if (manualBolts ? round.noTricks?.[index] : round.points[index] === 0) {
-          const count = ++state.bolts[index];
-          const amount = manualBolts ? game.legacyBoltPenalty ?? rules.boltPenalty : rules.boltPenalty;
-          const penalty = count >= rules.boltEvery ? amount : null;
-          boltEvents[index] = { count, penalty };
-          if (penalty !== null) {
-            state.bolts[index] = 0;
-            state.scores[index] -= penalty;
-            notes.push(`${name}: болт ${count} из ${rules.boltEvery}, штраф −${penalty}. Счётчик обнулён.`);
-            if (state.barrels[index] !== null && state.scores[index] < rules.barrelAt) {
-              const number = state.barrelNumbers[index];
-              const turn = Math.max(1, state.barrels[index].attempts);
-              reasons.push(['fine', number, turn]);
-              state.barrelFalls[index]++;
-              if (modern && number === 3) reasons.push(['zero', number, turn]);
-              state.barrels[index] = null;
-            }
-          } else {
-            notes.push(`${name}: болт ${count} из ${rules.boltEvery}.`);
-          }
+          awardBolt(index);
         } else if (rules.boltMode === 'consecutive') {
           if (state.bolts[index]) reasons.push(['clear', state.bolts[index]]);
           state.bolts[index] = 0;
         }
       }
-      // A third fall always ends at zero, even if a bolt was also charged.
-      if (reasons.some(([kind]) => kind === 'zero')) state.scores[index] = 0;
     });
     state.roundCount += 1;
     state.dealer = state.roundCount % players.length;
   }
 
+  // A third fall always ends at zero, even if a bolt was also charged.
+  events.forEach((reasons, i) => {
+    if (reasons.some(([kind]) => kind === 'zero')) state.scores[i] = 0;
+  });
   // Check the final score, including penalties, before determining the winner.
   const resets = [];
   if (!legacy) {

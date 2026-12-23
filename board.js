@@ -132,7 +132,8 @@ function ledgerCell(game, row, index) {
   const delta = row.deltas[index];
   const boltOnly = row.boltEvents[index] && delta === 0;
   const change = skip ? '<span title="Сдаёт, пропускает">—</span>' : signed(delta);
-  const amount = boltOnly ? '' : `<span class="delta-value${delta < 0 ? ' negative' : ''}">${change}</span>`;
+  const untouched = round.type === 'adjust' && delta === 0 && !boltOnly && !row.events?.[index]?.length;
+  const amount = untouched ? '<span aria-label="Без изменений">—</span>' : boltOnly ? '' : `<span class="delta-value${delta < 0 ? ' negative' : ''}">${change}</span>`;
   const total = row.scores[index];
   return `<td data-player="${index}">${amount}${renderEvents(game.rules, row, index)}
     <span class="running-total"><span class="visually-hidden">Всего </span>${total < 0 ? signed(total) : fmt(total)}</span></td>`;
