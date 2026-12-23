@@ -1,6 +1,6 @@
 import { DEFAULT_RULES, SCORING_VERSION, createGame, deriveGame, validateGame, validateRound, upgradeBoltRules } from './engine.js';
 import { renderLedger, renderPlayers, renderEvents, boltIcon, SUITS, esc, fmt, signed } from './board.js';
-import { broadcast, createHost, snapshot } from './live.js';
+import { broadcast, createHost, restoreHost, snapshot } from './live.js';
 import { qrSvg } from './qr.js';
 import { getPwaState, installApp, prepareUpdate } from './pwa.js';
 
@@ -171,12 +171,13 @@ function askConfirm(title, body, label, action, danger = false) {
 }
 
 function showSharing() {
+  if (restoring) return;
   if (!showing) {
     showModal(`${modalHeader('Показать счёт', 'Подключите телефон или планшет как табло зрителя.')}
       <div class="modal-body share-info">
         <p>Вы вводите очки здесь. По ссылке можно только смотреть имена игроков, счёт, болты и последние сдачи этой партии.</p>
         <p>Для показа нужен интернет. Зашифрованное табло передаётся через временный кеш Valkeyrie. Заметки и архив остаются на вашем устройстве.</p>
-        <p class="field-tip">Держите эту вкладку открытой. При её перезагрузке или смене партии показ прекратится.</p>
+        <p class="field-tip">Эту вкладку можно обновлять. При смене партии потребуется новая ссылка.</p>
         <div id="form-errors" class="error-box" role="alert"></div>
       </div>
       <div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Отмена</button>
@@ -191,7 +192,9 @@ function showSharing() {
         <input aria-label="Ссылка для просмотра" id="share-link" value="${esc(showing.link)}" readonly />
         <div class="share-tools"><button class="button button-outline" data-action="share-copy">Скопировать</button>
         ${navigator.share ? '<button class="button button-outline" data-action="share-send">Поделиться</button>' : ''}</div>
-        <p class="field-hint">У всех, кто получит ссылку, будет доступ к просмотру этой партии. Держите вкладку ведущего открытой.</p>
+        <p class="field-hint">По ссылке любой может смотреть эту партию. ${showing.host.resumable
+          ? 'После обновления этой вкладки показ продолжится с тем же QR-кодом.'
+          : 'Браузер не сохранил сеанс. После обновления вкладки потребуется новый QR-код.'}</p>
       </div>
     </div>
     <div class="modal-actions"><button class="button button-danger" data-action="stop-share">Остановить показ</button>
@@ -200,11 +203,13 @@ function showSharing() {
   sharingStatus();
 }
 
+let restoring = null;
+
 function sharingStatus() {
   const state = showing?.status;
   const indicator = $('#share-indicator');
   if (indicator) {
-    indicator.textContent = !state ? 'Показать счёт' : state === 'live' ? 'Показ включён' : state === 'offline' ? 'Нет связи' : 'Отправляем…';
+    indicator.textContent = restoring ? 'Восстанавливаем…' : !state ? 'Показать счёт' : state === 'live' ? 'Показ включён' : state === 'offline' ? 'Нет связи' : 'Отправляем…';
     indicator.dataset.state = state || '';
   }
   if (!showing || !$('#share-status')) return;
@@ -213,23 +218,47 @@ function sharingStatus() {
     state === 'offline' ? 'Нет связи с сервисом показа. Повторяем подключение. Можно продолжать игру.' : 'Обновляем табло…';
 }
 
+function connectHost(host) {
+  const link = new URL('./watch.html?v=1.2.0', location.href);
+  link.hash = host.fragment;
+  const sender = broadcast(host, status => {
+    if (showing?.sender !== sender) return;
+    showing.status = status;
+    if (status === 'live') showing.sent = true;
+    sharingStatus();
+  });
+  showing = { gameId: store.activeGame.id, host, sender, link: link.href, status: 'sending', sent: false };
+  syncSharing();
+}
+
+async function restoreSharing() {
+  const gameId = store.activeGame.id;
+  const request = restoring = { gameId };
+  try {
+    const host = await restoreHost(storageIssue ? null : gameId);
+    if (!host) return;
+    if (request !== restoring || gameId !== store.activeGame.id || storageIssue) {
+      host.forget();
+      return;
+    }
+    connectHost(host);
+  } catch {
+    if (request === restoring) toast('Не удалось восстановить показ. Включите его заново и отправьте новую ссылку.', true);
+  } finally {
+    if (request === restoring) restoring = null;
+    sharingStatus();
+  }
+}
+
 async function startSharing(button) {
+  if (showing || restoring) return;
   const game = store.activeGame;
   button.disabled = true;
   try {
-    const host = await createHost();
-    if (!modal.open || !button.isConnected || game !== store.activeGame) return;
-    const link = new URL('./watch.html?v=1.2.0', location.href);
-    link.hash = host.fragment;
-    const sender = broadcast(host, status => {
-      if (showing?.sender !== sender) return;
-      showing.status = status;
-      if (status === 'live') showing.sent = true;
-      sharingStatus();
-    });
-    showing = { gameId: game.id, sender, link: link.href, status: 'sending', sent: false };
+    const host = await createHost(storageIssue ? null : game.id);
+    if (!modal.open || !button.isConnected || game !== store.activeGame) { host.forget(); return; }
+    connectHost(host);
     showSharing();
-    syncSharing();
   } catch {
     stopSharing();
     if (button.isConnected) showErrors(['Не удалось создать защищённую ссылку. Откройте приложение по HTTPS в Safari или Chrome.']);
@@ -238,9 +267,11 @@ async function startSharing(button) {
 }
 
 function syncSharing() {
-  if (!showing) return;
   const game = store.activeGame;
+  if (restoring && restoring.gameId !== game.id) stopSharing();
+  if (!showing) { sharingStatus(); return; }
   if (game.id !== showing.gameId) { stopSharing(); return; }
+  if (storageIssue) showing.host.forget();
   if (showing.game !== game) {
     showing.game = game;
     showing.sender.update(snapshot(game, deriveGame(game)));
@@ -249,6 +280,7 @@ function syncSharing() {
 }
 
 function stopSharing() {
+  restoring = null;
   showing?.sender.stop();
   showing = null;
   sharingStatus();
@@ -274,11 +306,17 @@ async function sendInvitation() {
 }
 
 window.addEventListener('online', () => showing?.sender.resend());
-window.addEventListener('pagehide', () => {
-  if ($('#share-status')) closeModal(true);
-  stopSharing();
+window.addEventListener('pagehide', event => {
+  if (modal.open && $('#share-status')) closeModal(true);
+  // Reload must never send the signed end-of-show message.
+  if (event.persisted || showing?.host.resumable) showing?.sender.pause();
+  else if (showing) stopSharing();
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) showing?.sender.resume();
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) showing?.sender.resend(); });
+void restoreSharing();
 
 function openSetup(mode = 'new') {
   setupDraft = { mode, names: store.activeGame.players.slice(), count: store.activeGame.players.length };

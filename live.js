@@ -69,18 +69,103 @@ async function exchange(url, body, keepalive = false) {
   } finally { clearTimeout(timer); }
 }
 
-export async function createHost() {
+// Only this tab knows the invitation and the last reserved packet number.
+// IndexedDB can keep a CryptoKey without ever exporting the signing key.
+const SESSION = 'tysyacha-show-v1';
+function withKeys(mode, action) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(SESSION, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('keys');
+    open.onerror = open.onblocked = () => reject(new Error('Ключ показа недоступен.'));
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction('keys', mode);
+        tx.onabort = () => reject(tx.error);
+        const request = action(tx.objectStore('keys'));
+        tx.oncomplete = () => resolve(request.result);
+      } catch (error) { reject(error); }
+      finally { db.close(); }
+    };
+  });
+}
+
+function forgetSession(session) {
+  try {
+    if (JSON.parse(sessionStorage.getItem(SESSION))?.fragment === session.fragment) sessionStorage.removeItem(SESSION);
+  } catch { /* Storage is disabled. */ }
+  void withKeys('readwrite', keys => keys.delete(session.id)).catch(() => {});
+}
+
+export async function createHost(gameId) {
   const pair = await crypto.subtle.generateKey(curve, false, ['sign', 'verify']);
   const pub = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
   const raw = new Uint8Array([...crypto.getRandomValues(new Uint8Array(32)), ...pub]);
-  const { key, url } = await channel(raw, ['encrypt']);
-  let sequence = 0;
+  const fragment = 'v1.' + toText(raw);
+  const destination = await channel(raw, ['encrypt']);
+  let session;
+  if (gameId) {
+    const id = [Date.now(), destination.url];
+    try {
+      await withKeys('readwrite', keys => {
+        // A closed tab cannot clean up its key. Prune old keys on the next start.
+        keys.delete(IDBKeyRange.upperBound([Date.now() - 7 * 86400000]));
+        return keys.put(pair.privateKey, id);
+      });
+      session = { id, gameId, fragment, sequence: 0 };
+    } catch { /* Live sharing still works without persistent storage. */ }
+  }
+  return makeHost(destination, pair.privateKey, fragment, session);
+}
+
+export async function restoreHost(gameId) {
+  let saved;
+  try {
+    saved = sessionStorage.getItem(SESSION);
+    if (!saved) return null;
+    // A newly opened tab can inherit a copy of its opener's sessionStorage.
+    if (globalThis.performance?.getEntriesByType?.('navigation')[0]?.type === 'navigate') {
+      sessionStorage.removeItem(SESSION);
+      return null;
+    }
+    const session = JSON.parse(saved);
+    if (!gameId || session.gameId !== gameId) {
+      forgetSession(session);
+      return null;
+    }
+    if (!int(session.sequence) || !Array.isArray(session.id) || !int(session.id[0])) throw new Error();
+    const destination = await channel(parseFragment(session.fragment), ['encrypt']);
+    if (session.id[1] !== destination.url) throw new Error();
+    const privateKey = await withKeys('readonly', keys => keys.get(session.id));
+    if (!privateKey || privateKey.type !== 'private' || privateKey.extractable) throw new Error();
+    if (sessionStorage.getItem(SESSION) !== saved) return null;
+    return makeHost(destination, privateKey, session.fragment, session);
+  } catch {
+    if (!saved) return null;
+    try { if (sessionStorage.getItem(SESSION) === saved) sessionStorage.removeItem(SESSION); } catch {}
+    throw new Error('Не удалось восстановить показ. Включите его заново и отправьте новую ссылку.');
+  }
+}
+
+function makeHost({ key, url }, privateKey, fragment, session) {
+  let sequence = session?.sequence ?? 0;
   let closed = false;
+
+  function forget() {
+    if (session) forgetSession(session);
+    session = null;
+  }
 
   async function send(board) {
     if (closed) throw new Error('Показ завершён.');
-    if (board === null) closed = true;
+    if (board === null) { closed = true; forget(); }
     const packet = { sequence: ++sequence, sent: Date.now(), board };
+    if (session) {
+      // Reserve before any await, even if a reload interrupts an in-flight POST.
+      session.sequence = sequence;
+      try { sessionStorage.setItem(SESSION, JSON.stringify(session)); }
+      catch { forget(); }
+    }
     let bytes = encoder.encode(JSON.stringify(packet));
     // Keep the latest rows that fit, even with long, multi-byte player names.
     while (bytes.length > PACKET_LIMIT && packet.board?.rows.length > 1) {
@@ -97,18 +182,23 @@ export async function createHost() {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes);
     const sealed = new Uint8Array([...iv, ...new Uint8Array(cipher)]);
-    const proof = await crypto.subtle.sign(signature, pair.privateKey, sealed);
+    const proof = await crypto.subtle.sign(signature, privateKey, sealed);
     const body = toText(new Uint8Array([...new Uint8Array(proof), ...sealed]));
     if (body.length > LIMIT) throw new Error('Слишком большой объём данных для показа.');
     await exchange(url, body, closed);
   }
-  return { fragment: 'v1.' + toText(raw), send };
+  return { fragment, send, forget, get resumable() { return !!session; } };
 }
 
-export async function createViewer(fragment) {
+function parseFragment(fragment) {
   if (!/^v1\.[A-Za-z0-9_-]{130}$/.test(fragment)) throw new Error('Проверьте ссылку.');
   const raw = toBytes(fragment.slice(3));
   if (toText(raw) !== fragment.slice(3)) throw new Error('Неполная ссылка.');
+  return raw;
+}
+
+export async function createViewer(fragment) {
+  const raw = parseFragment(fragment);
   const pub = await crypto.subtle.importKey('raw', raw.slice(32), curve, false, ['verify']);
   const { key, url } = await channel(raw, ['decrypt']);
   let latest = 0;
@@ -166,6 +256,7 @@ export function broadcast(host, onStatus) {
   let latest;
   let busy = false;
   let stopped = false;
+  let paused = false;
   let retry = 3000;
   async function flush() {
     if (busy || pending === undefined) return;
@@ -176,12 +267,12 @@ export function broadcast(host, onStatus) {
     try {
       await host.send(board);
       retry = 3000;
-      if (!stopped && pending === undefined) {
+      if (!stopped && !paused && pending === undefined) {
         onStatus('live');
         timer = setTimeout(resend, 55000);
       }
     } catch {
-      if (!stopped) {
+      if (!stopped && !paused) {
         onStatus('offline');
         timer = setTimeout(resend, retry);
         retry = Math.min(30000, retry * 2);
@@ -192,7 +283,7 @@ export function broadcast(host, onStatus) {
     }
   }
   function resend() {
-    if (stopped || !latest) return;
+    if (stopped || paused || !latest) return;
     pending = latest;
     void flush();
   }
@@ -202,13 +293,25 @@ export function broadcast(host, onStatus) {
     onStatus('sending');
     resend();
   }
+  function pause() {
+    if (stopped) return;
+    paused = true;
+    clearTimeout(timer);
+    pending = undefined;
+  }
+  function resume() {
+    if (!paused || stopped) return;
+    paused = false;
+    resend();
+  }
   function stop() {
     if (stopped) return;
     stopped = true;
+    host.forget?.();
     clearTimeout(timer);
     latest = undefined;
     pending = null;
     void flush();
   }
-  return { update, resend, stop };
+  return { update, resend, pause, resume, stop };
 }

@@ -4,7 +4,7 @@ import { webcrypto } from 'node:crypto';
 import { setImmediate as drain } from 'node:timers/promises';
 import { createGame, deriveGame } from './engine.js';
 import { renderLedger, renderPlayers } from './board.js';
-import { broadcast, createHost, createViewer, snapshot, STALE_MS } from './live.js';
+import { broadcast, createHost, createViewer, restoreHost, snapshot, STALE_MS } from './live.js';
 
 // Use real WebCrypto, including on Node versions without a global crypto.
 globalThis.crypto ??= webcrypto;
@@ -23,6 +23,145 @@ function relay(t) {
 
 const gameOfThree = () => createGame(['Артём', 'Лена', 'Дмитрий']);
 const boardOf = game => snapshot(game, deriveGame(game));
+
+// Model the tab and the separate IndexedDB structured-clone boundary.
+function browserStorage(t) {
+  const tab = new Map(), keys = new Map();
+  const store = {
+    put(value, id) { keys.set(JSON.stringify(id), structuredClone(value)); return {}; },
+    get(id) { return { result: structuredClone(keys.get(JSON.stringify(id))) }; },
+    delete(id) {
+      if (id.before) {
+        for (const key of keys.keys()) if (JSON.parse(key)[0] < id.before) keys.delete(key);
+      } else keys.delete(JSON.stringify(id));
+      return {};
+    },
+  };
+  const globals = {
+    sessionStorage: {
+      getItem: key => tab.get(key) ?? null,
+      setItem: (key, value) => tab.set(key, value),
+      removeItem: key => tab.delete(key),
+    },
+    indexedDB: {
+      open() {
+        const request = { result: {
+          close() {},
+          transaction() {
+            const tx = { objectStore: () => store };
+            queueMicrotask(() => tx.oncomplete?.());
+            return tx;
+          },
+        } };
+        queueMicrotask(() => request.onsuccess());
+        return request;
+      },
+    },
+    IDBKeyRange: { upperBound: ([before]) => ({ before }) },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true });
+    t.after(() => original ? Object.defineProperty(globalThis, name, original) : delete globalThis[name]);
+  }
+  return { tab, keys };
+}
+
+test('перезагрузки ведущего сохраняют ссылку и порядок снимков у двух открытых зрителей', async t => {
+  const { requests, packets } = relay(t);
+  const { tab, keys } = browserStorage(t);
+  const game = gameOfThree();
+  const host = await createHost(game.id);
+  const viewers = await Promise.all([createViewer(host.fragment), createViewer(host.fragment)]);
+  assert.equal(host.resumable, true);
+  for (let i = 0; i < 4; i++) await host.send(boardOf(game));
+  for (const read of viewers) assert.deepEqual((await read()).board, boardOf(game));
+  const old = requests.filter(r => r.method === 'POST').at(-1);
+  assert.equal(keys.size, 1);
+  const [privateKey] = keys.values();
+  assert.equal(privateKey.type, 'private');
+  assert.equal(privateKey.extractable, false);
+  assert.ok(!JSON.stringify([...tab]).includes('Артём'));
+  assert.ok(!JSON.stringify([...keys.keys()]).includes(host.fragment));
+
+  for (let i = 1; i <= 2; i++) {
+    const resumed = await restoreHost(game.id);
+    assert.equal(resumed.fragment, host.fragment);
+    game.rounds.push({ id: String(i), type: 'adjust', adjustments: [15, 0, 0] });
+    await resumed.send(boardOf(game));
+    for (const read of viewers) assert.deepEqual((await read()).board, boardOf(game));
+  }
+  assert.equal(packets.size, 1);
+  packets.set(old.url, old.body);
+  await assert.rejects(viewers[0](), /Устаревшие/);
+  const resumed = await restoreHost(game.id);
+  await resumed.send(null);
+  for (const read of viewers) assert.deepEqual(await read(), { ended: true });
+  assert.equal(await restoreHost(game.id), null);
+  assert.equal(tab.size + keys.size, 0);
+});
+
+test('в другую партию и в новую вкладку показ не переносится', async t => {
+  relay(t);
+  const { tab, keys } = browserStorage(t);
+  const game = gameOfThree();
+  const host = await createHost(game.id);
+  await host.send(boardOf(game));
+  const [key, value] = [...tab][0];
+  const navigation = t.mock.method(performance, 'getEntriesByType', () => [{ type: 'navigate' }]);
+  assert.equal(await restoreHost(game.id), null);
+  assert.equal(tab.size, 0);
+  assert.equal(keys.size, 1);
+  navigation.mock.restore();
+  tab.set(key, value);
+  assert.equal(await restoreHost(gameOfThree().id), null);
+  assert.equal(await restoreHost(game.id), null);
+  assert.equal(tab.size + keys.size, 0);
+});
+
+test('если браузер запрещает хранить ключ или сеанс, показ доступен до обновления', async t => {
+  relay(t);
+  const { keys } = browserStorage(t);
+  const game = gameOfThree();
+  const deny = () => { throw new Error('Storage disabled'); };
+  for (const [obj, method] of [[indexedDB, 'open'], [sessionStorage, 'setItem']]) {
+    const blocked = t.mock.method(obj, method, deny);
+    const host = await createHost(game.id);
+    const read = await createViewer(host.fragment);
+    await host.send(boardOf(game));
+    assert.equal(host.resumable, false);
+    assert.deepEqual((await read()).board, boardOf(game));
+    assert.equal(await restoreHost(game.id), null);
+    blocked.mock.restore();
+  }
+  assert.equal(keys.size, 0);
+});
+
+test('пауза при уходе со страницы не завершает показ, ручная остановка сразу запрещает восстановление', async t => {
+  const sent = [];
+  let release, forgotten = 0;
+  const stream = broadcast({
+    forget() { forgotten++; },
+    send: board => new Promise(resolve => { sent.push(board); release = resolve; }),
+  }, () => {});
+  t.after(() => stream.stop());
+  stream.update(1);
+  stream.update(2);
+  stream.pause();
+  release();
+  await drain();
+  stream.resend();
+  assert.deepEqual(sent, [1]);
+  assert.equal(forgotten, 0);
+  stream.resume();
+  assert.deepEqual(sent, [1, 2]);
+  stream.stop();
+  assert.equal(forgotten, 1);
+  release();
+  await drain();
+  assert.deepEqual(sent, [1, 2, null]);
+  release();
+});
 
 test('два зрителя получают один счёт, изменения и отмену без доступа к записи и архиву', async t => {
   const { requests } = relay(t);
