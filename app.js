@@ -1,14 +1,13 @@
-import { DEFAULT_RULES, createGame, deriveGame, validateGame, validateRound } from './engine.js';
+import { DEFAULT_RULES, createGame, deriveGame, validateGame, validateRound, upgradeBoltRules } from './engine.js';
+import { renderLedger, renderPlayers, SUITS, esc, fmt, signed } from './board.js';
+import { broadcast, createHost, snapshot } from './live.js';
+import { qrSvg } from './qr.js';
 import { getPwaState, installApp, prepareUpdate } from './pwa.js';
 
 const STORAGE_KEY = 'tysyacha-v1';
-const SUITS = ['♠', '♥', '♣', '♦'];
 const $ = selector => document.querySelector(selector);
-const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const copy = value => JSON.parse(JSON.stringify(value));
 const uid = () => globalThis.crypto?.randomUUID?.() || `r-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-const fmt = value => Number(value).toLocaleString('ru-RU');
-const signed = value => value > 0 ? `+${fmt(value)}` : value < 0 ? `−${fmt(Math.abs(value))}` : '0';
 const numeric = value => String(value ?? '').trim() === '' ? NaN : Number(value);
 const dateLabel = value => new Date(value).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
 const fullDate = value => new Date(value).toLocaleString('ru-RU', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
@@ -48,6 +47,7 @@ let confirmAction = null;
 let importDraft = null;
 let dialogDirty = false;
 const modal = $('#modal');
+let showing = null;
 
 function initialStore() { return { version: 1, revision: uid(), activeGame: createGame(['Артём', 'Игрок 2', 'Игрок 3']), games: [], lastBackupAt: null }; }
 function validateStore(data) {
@@ -60,6 +60,8 @@ function validateStore(data) {
     if (ids.has(game.id)) return ['В сохранении повторяется одна и та же партия.'];
     ids.add(game.id);
   }
+  data.activeGame = upgradeBoltRules(data.activeGame);
+  data.games = data.games.map(upgradeBoltRules);
   return [];
 }
 function loadStore() {
@@ -128,47 +130,31 @@ function render() {
   const count = allGames().length;
   $('#history-count').textContent = count; $('#history-count').hidden = !count;
   $('#main').innerHTML = warningMarkup() + (currentView === 'history' ? renderHistory() : renderGame(currentGame(), !!archiveId));
-  document.querySelectorAll('.player-score').forEach(node => { const length = node.firstChild.textContent.replace(/\s/g, '').length; node.classList.toggle('score-long', length >= 4); node.classList.toggle('score-verylong', length >= 7); });
   $('#storage-status').innerHTML = icon(storageIssue ? 'info' : 'check-circle') + (storageIssue ? 'Скачайте копию для сохранности' : 'Сохраняется на этом устройстве');
   updatePwa(getPwaState());
   hydrateIcons();
+  syncSharing();
 }
 function renderGame(game, isArchive = false) {
   const result = deriveGame(game);
-  const last = result.rows.at(-1);
   const roundsLabel = result.roundCount ? `Сыграно сдач: ${result.roundCount}` : 'Всё готово для первой сдачи';
-  const gameNumber = isArchive ? store.games.findIndex(item => item.id === game.id) + 1 : store.games.length + 1;
   const winnerNames = result.winners.map(index => esc(game.players[index])).join(' и ');
   const title = result.winner !== null ? 'Партия сыграна.' : 'Игра продолжается.';
   return `${isArchive ? `<div class="view-archive-note"><span>${icon('archive')} Партия от ${esc(fullDate(game.createdAt))}</span><button class="button button-quiet" data-action="resume" data-id="${esc(game.id)}">Вернуть к столу</button></div>` : ''}
     <div class="page-heading"><div><div class="eyebrow">В кругу своих</div><h1>${game.rounds.length ? title : 'Собрались? Раздаём.'}</h1><p class="subtitle">Карты в руках. Порядок в счёте.</p></div><div class="heading-actions"><button class="button button-outline" data-action="new-game">${icon('plus')}<span><span class="label-desktop">Новая </span>партия</span></button></div></div>
     ${result.winner !== null ? `<div class="win-banner"><div class="win-content"><span class="winner-trophy">${icon('trophy')}</span><div><h2>${winnerNames} ${result.winners.length > 1 ? 'победили!' : 'побеждает!'}</h2><p>${fmt(Math.max(...result.scores))} очков · ${result.roundCount} сдач. Есть повод для реванша.</p></div></div><button class="button button-primary" data-action="new-game">Сыграть ещё</button></div>` : ''}
-    <div class="game-layout"><div class="game-main"><section class="scoreboard" aria-label="Счёт игроков"><div class="scoreboard-top"><span class="scoreboard-label">За столом · ${game.players.length} игрока</span><span class="target-label">${icon('trophy')}До ${fmt(game.rules.target)}</span></div><div class="players-grid ${game.players.length === 4 ? 'four' : ''}">${game.players.map((name, index) => {
-      const barrel = result.barrels[index];
-      const progress = Math.max(0, Math.min(100, result.scores[index] / game.rules.target * 100));
-      const status = barrel ? `<span class="barrel-badge">Бочка ${barrel.attempts}/${game.rules.barrelAttempts}</span>` : game.rules.boltsEnabled ? `<span>${result.bolts[index] ? `Болты ${result.bolts[index]}/${game.rules.boltEvery}` : 'Без болтов'}</span>` : '<span>В игре</span>';
-      return `<article class="player-card"><div class="player-top"><span class="player-name" title="${esc(name)}">${esc(name)}</span><span class="player-suit" aria-hidden="true">${SUITS[index]}</span></div><div class="player-score ${result.scores[index] < 0 ? 'negative' : ''}">${result.scores[index] < 0 ? '−' + fmt(Math.abs(result.scores[index])) : fmt(result.scores[index])}<span class="score-unit">очк.</span></div><div class="player-meta">${last && last.deltas[index] ? `<span class="player-delta ${last.deltas[index] < 0 ? 'negative' : ''}">${signed(last.deltas[index])}</span>` : ''}${status}</div><div class="progress-track" role="progressbar" aria-label="${esc(name)}: прогресс до победы" aria-valuemin="0" aria-valuemax="${game.rules.target}" aria-valuenow="${Math.max(0, Math.min(game.rules.target, result.scores[index]))}"><div class="progress-fill" style="width:${progress}%"></div></div></article>`;
-    }).join('')}</div><div class="scoreboard-bottom"><span>${roundsLabel}</span>${!isArchive ? `<button data-action="players">${icon('players')}Участники</button>` : `<span>${esc(dateLabel(game.createdAt))}</span>`}</div></section>
-    <section class="ledger" aria-labelledby="ledger-title"><div class="section-header"><div><h2 id="ledger-title">Ход игры${result.rows.length ? `<span class="round-count">${result.rows.length}</span>` : ''}</h2><p class="section-subtitle">Каждая сдача на своём месте</p></div>${icon('cards')}</div>${result.rows.length ? renderLedger(game, result, isArchive) : `<div class="empty-ledger"><div class="mini-cards" aria-hidden="true"><span class="mini-card">♣</span><span class="mini-card">♠</span><span class="mini-card">♥</span></div><h3>Большая игра начинается с нуля</h3><p>Запишите первую сдачу — мы посчитаем очки и сохраним результат.</p></div>`}
+    <div class="game-layout"><div class="game-main"><section class="scoreboard" aria-label="Счёт игроков"><div class="scoreboard-top"><span class="scoreboard-label">За столом · ${game.players.length} игрока</span><span class="target-label">${icon('trophy')}До ${fmt(game.rules.target)}</span></div>${renderPlayers(game.players, game.rules, result)}<div class="scoreboard-bottom"><span>${roundsLabel}</span>${!isArchive && location.protocol !== 'file:' ? `<button data-action="show-share">${icon('share')}<span id="share-indicator">Показать счёт</span></button>` : ''}${!isArchive ? `<button data-action="players">${icon('players')}Участники</button>` : `<span>${esc(dateLabel(game.createdAt))}</span>`}</div></section>
+    <section class="ledger" aria-labelledby="ledger-title"><div class="section-header"><div><h2 id="ledger-title">Ход игры${result.rows.length ? `<span class="round-count">${result.rows.length}</span>` : ''}</h2><p class="section-subtitle">Каждая сдача на своём месте</p></div>${icon('cards')}</div>${result.rows.length ? renderLedger(game, result, isArchive ? 'archive' : 'edit', icon) : `<div class="empty-ledger"><div class="mini-cards" aria-hidden="true"><span class="mini-card">♣</span><span class="mini-card">♠</span><span class="mini-card">♥</span></div><h3>Большая игра начинается с нуля</h3><p>Запишите первую сдачу — мы посчитаем очки и сохраним результат.</p></div>`}
     ${!isArchive ? `<div class="ledger-actions"><button class="button button-quiet button-small" data-action="undo" ${!game.rounds.length ? 'disabled' : ''}>${icon('undo')}Отменить последнюю</button><button class="button button-quiet button-small" data-action="adjust" ${result.winner !== null ? 'disabled' : ''}>${icon('edit')}Корректировка</button></div>` : ''}</section></div>
     <aside class="game-sidebar"><section class="next-round"><div class="next-round-heading"><h2>${result.winner !== null ? 'До следующей игры' : `Сдача № ${result.roundCount + 1}`}</h2><span class="round-number" aria-hidden="true">${String(result.roundCount + 1).padStart(2, '0')}</span></div><p>${result.winner !== null ? 'Результаты сохранены. Начнём новую партию?' : 'Укажите заказ и очки. Остальное посчитаем.'}</p><button class="button button-primary button-full" data-action="${isArchive ? 'resume' : result.winner !== null ? 'new-game' : 'add-round'}" ${isArchive ? `data-id="${esc(game.id)}"` : ''}>${icon(isArchive ? 'cards' : 'plus')}${isArchive ? 'Вернуть к столу' : result.winner !== null ? 'Новая партия' : 'Записать сдачу'}</button><div class="dealer-row">${icon('cards')}<span>${result.winner !== null ? 'Хорошо сыграли!' : `${game.players.length === 4 ? 'Сдаёт и отдыхает' : 'Сдаёт'}: <strong>${esc(game.players[result.dealer])}</strong>`}</span></div></section>
     <section class="rules-card"><div class="rules-heading"><h3>По вашим правилам</h3>${icon('rules')}</div><div class="rule-line"><span>Бочка</span><strong>${game.rules.barrelEnabled ? `${fmt(game.rules.barrelAt)} · ${game.rules.barrelAttempts} попытки` : 'Выключена'}</strong></div><div class="rule-line"><span>Болты</span><strong>${game.rules.boltsEnabled ? `${game.rules.boltEvery} → −${game.rules.boltPenalty}` : 'Выключены'}</strong></div><div class="rule-line"><span>Округление</span><strong>${game.rules.rounding === 1 ? 'Без округления' : `До ${game.rules.rounding}`}</strong></div><div class="rule-line"><span>Роспись</span><strong>По ½ заказа</strong></div><div class="rule-line"><span>Самосвал</span><strong>555 → 0</strong></div><button class="button button-quiet" data-action="rules" ${isArchive ? 'data-readonly="true"' : ''}>${icon('rules')}${isArchive ? 'Посмотреть правила' : 'Настроить правила'}</button></section>
     <div class="save-note">${icon(storageIssue ? 'info' : 'check-circle')}<p>${storageIssue ? 'Скачайте копию перед закрытием приложения.' : 'Можно закрыть приложение.<br>Партия дождётся вас.'}</p></div></aside></div>`;
 }
-function renderLedger(game, result, isArchive) {
-  return `<div class="table-scroll"><table class="ledger-table"><thead><tr><th scope="col">Сдача</th>${game.players.map(name => `<th scope="col" title="${esc(name)}">${esc(name.length > 10 ? name.slice(0, 9) + '…' : name)}</th>`).join('')}<th scope="col"><span class="visually-hidden">Запись</span></th></tr></thead><tbody>${[...result.rows].reverse().map(row => {
-    const round = row.round;
-    const actualNumber = game.rounds.slice(0, row.index).filter(item => item.type !== 'adjust').length;
-    const label = round.type === 'adjust' ? 'Поправка' : `№ ${actualNumber}`;
-    const detail = round.type === 'adjust' ? round.note || 'Ручной счёт' : `${game.players[round.contractor]} · ${round.bid}${round.type === 'rospis' ? ' · роспись' : ''}`;
-    return `<tr><td><span class="round-title">${label}</span><span class="round-note" title="${esc(detail)}">${esc(detail)}</span></td>${row.deltas.map((delta, index) => `<td><span class="delta-value ${delta < 0 ? 'negative' : ''}">${signed(delta)}</span><span class="running-total">${row.resets.includes(index) ? '555 → 0' : fmt(row.scores[index])}</span></td>`).join('')}<td><button class="icon-button" data-action="${isArchive ? 'round-details' : 'edit-round'}" data-id="${esc(round.id)}" aria-label="${isArchive ? 'Подробности' : 'Исправить'} ${round.type === 'adjust' ? 'корректировку' : `сдачу ${actualNumber}`}">${icon(isArchive ? 'info' : 'edit')}</button></td></tr>`;
-  }).join('')}</tbody></table></div>`;
-}
 function renderHistory() {
   const games = allGames();
   return `<div class="page-heading"><div><div class="eyebrow">За этим столом</div><h1>Есть что вспомнить.</h1><p class="subtitle">Ваши партии, результаты и реванши.</p></div><button class="button button-outline" data-action="new-game">${icon('plus')}Новая партия</button></div>${games.length ? `<div class="history-grid">${games.map(game => {
     const result = deriveGame(game), isCurrent = game.id === store.activeGame.id;
-    return `<article class="history-card"><div class="history-card-header"><span>${esc(dateLabel(game.createdAt))}</span><span>${result.winner !== null ? 'Завершена' : isCurrent ? 'За столом' : 'На паузе'}</span></div><h2>${result.winner !== null ? 'Победа ' + result.winners.map(index => esc(game.players[index])).join(' и ') : 'Игра до ' + fmt(game.rules.target)}</h2><p class="section-subtitle">${result.roundCount} сдач · ${game.players.length} игрока</p><div style="margin-top:15px">${game.players.map((name, index) => `<div class="history-player ${result.winners.includes(index) ? 'winner' : ''}"><span>${SUITS[index]} ${esc(name)}</span><span>${fmt(result.scores[index])}</span></div>`).join('')}</div><div class="history-card-actions"><button class="button button-outline button-small" data-action="view-game" data-id="${esc(game.id)}">${isCurrent ? 'К партии' : 'Открыть'}</button>${!isCurrent ? `<button class="icon-button" data-action="delete-game" data-id="${esc(game.id)}" aria-label="Удалить партию от ${esc(dateLabel(game.createdAt))}">${icon('trash')}</button>` : ''}</div></article>`;
+    return `<article class="history-card"><div class="history-card-header"><span>${esc(dateLabel(game.createdAt))}</span><span>${result.winner !== null ? 'Завершена' : isCurrent ? 'За столом' : 'На паузе'}</span></div><h2>${result.winner !== null ? 'Победа ' + result.winners.map(index => esc(game.players[index])).join(' и ') : 'Игра до ' + fmt(game.rules.target)}</h2><p class="section-subtitle">${result.roundCount} сдач · ${game.players.length} игрока</p><div style="margin-top:15px">${game.players.map((name, index) => `<div data-player="${index}" class="history-player ${result.winners.includes(index) ? 'winner' : ''}"><span>${SUITS[index]} ${esc(name)}</span><span>${fmt(result.scores[index])}</span></div>`).join('')}</div><div class="history-card-actions"><button class="button button-outline button-small" data-action="view-game" data-id="${esc(game.id)}">${isCurrent ? 'К партии' : 'Открыть'}</button>${!isCurrent ? `<button class="icon-button" data-action="delete-game" data-id="${esc(game.id)}" aria-label="Удалить партию от ${esc(dateLabel(game.createdAt))}">${icon('trash')}</button>` : ''}</div></article>`;
   }).join('')}</div>` : `<div class="history-empty">${icon('clock')}<h2>Здесь появятся ваши партии</h2><p>После первой записанной сдачи игра появится в истории. Можно вернуться к ней в любой момент.</p><button class="button button-primary" data-view="game">К столу</button></div>`}<div class="history-toolbar"><button class="button button-outline" data-action="export">${icon('download')}Скачать резервную копию</button><button class="button button-quiet" data-action="import">${icon('upload')}Восстановить из файла</button></div><p class="backup-time">${store.lastBackupAt ? `Последняя выгрузка: ${esc(fullDate(store.lastBackupAt))}. ` : ''}История хранится на этом устройстве. Копия поможет перенести её на другое.</p>`;
 }
 
@@ -184,6 +170,116 @@ function askConfirm(title, body, label, action, danger = false) {
   confirmAction = action;
 }
 
+function showSharing() {
+  if (!showing) {
+    showModal(`${modalHeader('Показать счёт', 'Подключите телефон или планшет как табло зрителя.')}
+      <div class="modal-body share-info">
+        <p>Вы вводите очки здесь. По ссылке можно только смотреть имена игроков, счёт, болты и последние сдачи этой партии.</p>
+        <p>Для показа нужен интернет. Зашифрованное табло передаётся через временный кеш Valkeyrie. Заметки и архив остаются на вашем устройстве.</p>
+        <p class="field-tip">Держите эту вкладку открытой. При её перезагрузке или смене партии показ прекратится.</p>
+        <div id="form-errors" class="error-box" role="alert"></div>
+      </div>
+      <div class="modal-actions"><button class="button button-quiet" data-action="close-modal">Отмена</button>
+      <button class="button button-primary" data-action="start-share">Включить показ</button></div>`);
+    return;
+  }
+  showModal(`${modalHeader('Табло зрителя', 'Отсканируйте код камерой другого устройства или отправьте ссылку.')}
+    <div class="modal-body share-body">
+      <div id="share-status" role="status"></div>
+      <div id="invitation" hidden>
+        <div class="share-qr" role="img" aria-label="QR-код для просмотра счёта">${qrSvg(showing.link)}</div>
+        <input aria-label="Ссылка для просмотра" id="share-link" value="${esc(showing.link)}" readonly />
+        <div class="share-tools"><button class="button button-outline" data-action="share-copy">Скопировать</button>
+        ${navigator.share ? '<button class="button button-outline" data-action="share-send">Поделиться</button>' : ''}</div>
+        <p class="field-hint">У всех, кто получит ссылку, будет доступ к просмотру этой партии. Держите вкладку ведущего открытой.</p>
+      </div>
+    </div>
+    <div class="modal-actions"><button class="button button-danger" data-action="stop-share">Остановить показ</button>
+      <button class="button button-primary" data-action="close-modal">К игре</button></div>`);
+  $('#share-link').addEventListener('click', event => event.target.select());
+  sharingStatus();
+}
+
+function sharingStatus() {
+  const state = showing?.status;
+  const indicator = $('#share-indicator');
+  if (indicator) {
+    indicator.textContent = !state ? 'Показать счёт' : state === 'live' ? 'Показ включён' : state === 'offline' ? 'Нет связи' : 'Отправляем…';
+    indicator.dataset.state = state || '';
+  }
+  if (!showing || !$('#share-status')) return;
+  $('#invitation').hidden = !showing.sent;
+  $('#share-status').textContent = state === 'live' ? 'Показ включён · только просмотр' :
+    state === 'offline' ? 'Нет связи с сервисом показа. Повторяем подключение. Можно продолжать игру.' : 'Обновляем табло…';
+}
+
+async function startSharing(button) {
+  const game = store.activeGame;
+  button.disabled = true;
+  try {
+    const host = await createHost();
+    if (!modal.open || !button.isConnected || game !== store.activeGame) return;
+    const link = new URL('./watch.html', location.href);
+    link.hash = host.fragment;
+    const sender = broadcast(host, status => {
+      if (showing?.sender !== sender) return;
+      showing.status = status;
+      if (status === 'live') showing.sent = true;
+      sharingStatus();
+    });
+    showing = { gameId: game.id, sender, link: link.href, status: 'sending', sent: false };
+    showSharing();
+    syncSharing();
+  } catch {
+    stopSharing();
+    if (button.isConnected) showErrors(['Не удалось создать защищённую ссылку. Откройте приложение по HTTPS в Safari или Chrome.']);
+    else { closeModal(true); toast('Не удалось начать показ.', true); }
+  } finally { button.disabled = false; }
+}
+
+function syncSharing() {
+  if (!showing) return;
+  const game = store.activeGame;
+  if (game.id !== showing.gameId) { stopSharing(); return; }
+  if (showing.game !== game) {
+    showing.game = game;
+    showing.sender.update(snapshot(game, deriveGame(game)));
+  }
+  sharingStatus();
+}
+
+function stopSharing() {
+  showing?.sender.stop();
+  showing = null;
+  sharingStatus();
+}
+
+async function copyInvitation() {
+  const input = $('#share-link');
+  if (!showing || !input) return;
+  const button = $('[data-action="share-copy"]');
+  try {
+    await navigator.clipboard.writeText(showing.link);
+    button.textContent = 'Скопировано';
+  } catch {
+    input.focus();
+    input.select();
+    $('#share-status').textContent = 'Скопируйте выделенную ссылку вручную.';
+  }
+}
+async function sendInvitation() {
+  if (!showing) return;
+  try { await navigator.share({ title: 'Тысяча · Табло зрителя', url: showing.link }); }
+  catch (error) { if (error.name !== 'AbortError') await copyInvitation(); }
+}
+
+window.addEventListener('online', () => showing?.sender.resend());
+window.addEventListener('pagehide', () => {
+  if ($('#share-status')) closeModal(true);
+  stopSharing();
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) showing?.sender.resend(); });
+
 function openSetup(mode = 'new') {
   setupDraft = { mode, names: store.activeGame.players.slice(), count: store.activeGame.players.length };
   renderSetup();
@@ -193,7 +289,7 @@ function renderSetup() {
   const isEdit = setupDraft.mode === 'edit';
   const canCount = !isEdit || !store.activeGame.rounds.length;
   showModal(`<form id="setup-form" novalidate>${modalHeader(isEdit ? 'Кто за столом?' : 'Новая партия', isEdit ? 'Имена можно поменять в любой момент.' : 'Хорошая компания — главное условие.')}
-    <div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${canCount ? `<div class="segmented" aria-label="Количество игроков"><button type="button" class="${setupDraft.count === 3 ? 'active' : ''}" data-action="player-count" data-count="3">Трое игроков</button><button type="button" class="${setupDraft.count === 4 ? 'active' : ''}" data-action="player-count" data-count="4">Четверо игроков</button></div>` : ''}<div class="setup-names">${Array.from({ length: setupDraft.count }, (_, index) => `<label class="setup-name"><span aria-hidden="true">${SUITS[index]}</span><input class="compact-input" name="player-name" aria-label="Имя игрока ${index + 1}" type="text" autocomplete="off" maxlength="24" value="${esc(setupDraft.names[index] ?? `Игрок ${index + 1}`)}" required /></label>`).join('')}</div><p class="field-hint">${setupDraft.count === 4 ? 'Вчетвером сдающий пропускает свою сдачу. Очередь меняется автоматически.' : 'Первым сдаёт первый игрок в списке. Далее — по очереди.'}</p>${!isEdit && store.activeGame.rounds.length ? '<div class="field-tip" style="margin-top:20px">Текущая партия останется в истории. Настройки правил перенесутся в новую.</div>' : ''}${recoveryRaw ? '<div class="field-tip">Новое сохранение заменит повреждённые данные. Сначала скачайте исходный файл через сообщение на главном экране.</div>' : ''}</div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Отмена</button><button type="submit" class="button button-primary">${isEdit ? 'Сохранить имена' : 'Начать игру'}</button></div></form>`);
+    <div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${canCount ? `<div class="segmented" aria-label="Количество игроков"><button type="button" class="${setupDraft.count === 3 ? 'active' : ''}" data-action="player-count" data-count="3">Трое игроков</button><button type="button" class="${setupDraft.count === 4 ? 'active' : ''}" data-action="player-count" data-count="4">Четверо игроков</button></div>` : ''}<div class="setup-names">${Array.from({ length: setupDraft.count }, (_, index) => `<label class="setup-name" data-player="${index}"><span aria-hidden="true">${SUITS[index]}</span><input class="compact-input" name="player-name" aria-label="Имя игрока ${index + 1}" type="text" autocomplete="off" maxlength="24" value="${esc(setupDraft.names[index] ?? `Игрок ${index + 1}`)}" required /></label>`).join('')}</div><p class="field-hint">${setupDraft.count === 4 ? 'Вчетвером сдающий пропускает свою сдачу. Очередь меняется автоматически.' : 'Первым сдаёт первый игрок в списке. Далее — по очереди.'}</p>${!isEdit && store.activeGame.rounds.length ? '<div class="field-tip" style="margin-top:20px">Текущая партия останется в истории. Настройки правил перенесутся в новую.</div>' : ''}${recoveryRaw ? '<div class="field-tip">Новое сохранение заменит повреждённые данные. Сначала скачайте исходный файл через сообщение на главном экране.</div>' : ''}</div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Отмена</button><button type="submit" class="button button-primary">${isEdit ? 'Сохранить имена' : 'Начать игру'}</button></div></form>`);
 }
 function saveSetup() {
   readSetup();
@@ -226,10 +322,9 @@ function openRound(id = null, type = 'play') {
   roundDraft = editRoundIndex >= 0 ? copy(game.rounds[editRoundIndex]) : {
     id: uid(), type, dealer: result.dealer, contractor: (result.dealer + 1) % game.players.length, bid: 100,
     points: game.players.map((_, index) => game.players.length === 4 && index === result.dealer ? 0 : ''),
-    noTricks: game.players.map(() => false), adjustments: game.players.map(() => 0), note: '',
+    adjustments: game.players.map(() => 0), note: '',
   };
-  roundDraft.noTricks ??= game.players.map(() => false);
-  roundDraft.points ??= game.players.map(() => '');
+  roundDraft.points ??= game.players.map((_, i) => game.players.length === 4 && i === roundDraft.dealer ? 0 : '');
   roundDraft.adjustments ??= game.players.map(() => 0);
   renderRoundForm();
 }
@@ -241,28 +336,27 @@ function readRoundForm() {
   roundDraft.note = String(data.get('note') ?? '').trim();
   if (roundDraft.type === 'play') {
     roundDraft.points = store.activeGame.players.map((_, index) => numeric(data.get(`points-${index}`)));
-    roundDraft.noTricks = store.activeGame.players.map((_, index) => data.get(`no-tricks-${index}`) === 'on');
   } else if (roundDraft.type === 'adjust') roundDraft.adjustments = store.activeGame.players.map((_, index) => numeric(data.get(`adjust-${index}`)));
 }
 function cleanRound(draft) {
-  const round = { id: draft.id, type: draft.type, note: draft.note || '', scoringVersion: 2 };
+  const round = { id: draft.id, type: draft.type, note: draft.note || '', scoringVersion: 3 };
   if (draft.type === 'adjust') round.adjustments = draft.adjustments;
-  else { round.dealer = draft.dealer; round.contractor = draft.contractor; round.bid = draft.bid; if (draft.type === 'play') { round.points = draft.points; round.noTricks = draft.noTricks; } }
+  else { round.dealer = draft.dealer; round.contractor = draft.contractor; round.bid = draft.bid; if (draft.type === 'play') round.points = draft.points; }
   return round;
 }
 function renderRoundForm() {
   const game = store.activeGame;
   const isAdjust = roundDraft.type === 'adjust';
   const editing = editRoundIndex >= 0;
-  const legacyEdit = editing && game.rules.rospisReward !== undefined && roundDraft.scoringVersion !== 2;
+  const legacyEdit = editing && roundDraft.scoringVersion !== 3;
   const roundNumber = game.rounds.slice(0, editing ? editRoundIndex + 1 : game.rounds.length).filter(round => round.type !== 'adjust').length + (editing ? 0 : 1);
   const val = value => Number.isFinite(value) ? String(value) : '';
-  showModal(`<form id="round-form" novalidate>${modalHeader(isAdjust ? 'Корректировка счёта' : `${editing ? 'Исправить сдачу' : 'Сдача'} № ${roundNumber}`, isAdjust ? 'Прибавьте или вычтите очки вручную.' : 'Введите фактический результат, мы применим правила.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${editing ? `<div class="note-edit">При сохранении пересчитаются все последующие сдачи, болты и бочка.${legacyEdit ? ' Для этой записи начнут действовать новые правила росписи и сброса на 555.' : ''}</div>` : ''}
+  showModal(`<form id="round-form" novalidate>${modalHeader(isAdjust ? 'Корректировка счёта' : `${editing ? 'Исправить сдачу' : 'Сдача'} № ${roundNumber}`, isAdjust ? 'Прибавьте или вычтите очки вручную.' : 'Введите фактический результат, мы применим правила.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${editing ? `<div class="note-edit">При сохранении пересчитаются все последующие сдачи, болты и бочка.${legacyEdit ? ' Для этой записи применятся текущие правила, включая автоматические болты за ноль.' : ''}</div>` : ''}
     ${!isAdjust ? `<div class="segmented" aria-label="Тип сдачи"><button type="button" class="${roundDraft.type === 'play' ? 'active' : ''}" data-action="round-type" data-type="play" ${editing && game.rounds[editRoundIndex].type === 'adjust' ? 'disabled' : ''}>Сыграли</button><button type="button" class="${roundDraft.type === 'rospis' ? 'active' : ''}" data-action="round-type" data-type="rospis">Роспись</button></div><div class="form-row"><div class="field"><label for="contractor">Кто заказывал</label><select id="contractor" name="contractor">${game.players.map((name, index) => game.players.length === 4 && index === roundDraft.dealer ? '' : `<option value="${index}" ${roundDraft.contractor === index ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></div><div class="field"><label for="bid">Заказ</label><input id="bid" name="bid" type="number" inputmode="numeric" min="100" max="400" step="5" value="${val(roundDraft.bid)}" required /></div></div>` : '<div class="field-tip">Укажите изменение, например −50 или 100. При попадании ровно на 555 счёт обнулится. Бочка и цель партии продолжают действовать.</div>'}
     ${roundDraft.type === 'rospis' ? `<div class="field-tip">Заказчик теряет сумму заказа. Два защитника получают по половине заказа.${game.players.length === 4 ? ' Сдающий пропускает сдачу.' : ''} На бочке действуют её правила. Болты не меняются.</div>` : `<p class="form-section-label">${isAdjust ? 'На сколько изменить счёт' : 'Набранные очки'}</p><div class="points-list">${game.players.map((name, index) => {
       const sitting = !isAdjust && game.players.length === 4 && roundDraft.dealer === index;
-      return `<div class="points-row ${sitting ? 'sitting' : ''}" ${isAdjust ? 'style="grid-template-columns:1fr 120px"' : ''}><label class="points-name" for="${isAdjust ? 'adjust' : 'points'}-${index}">${esc(name)}<span class="points-role" data-role-index="${index}">${isAdjust ? 'Изменение очков' : sitting ? 'Сдаёт, пропускает' : roundDraft.contractor === index ? 'Заказчик' : 'Защитник'}</span></label><input id="${isAdjust ? 'adjust' : 'points'}-${index}" name="${isAdjust ? 'adjust' : 'points'}-${index}" type="number" inputmode="${isAdjust ? 'text' : 'numeric'}" min="${isAdjust ? -1000 : 0}" max="${isAdjust ? 1000 : 400}" step="1" placeholder="—" value="${val(isAdjust ? roundDraft.adjustments[index] : roundDraft.points[index])}" ${sitting ? 'readonly aria-readonly="true"' : ''} required />${!isAdjust ? `<label class="check-label"><input type="checkbox" name="no-tricks-${index}" ${roundDraft.noTricks[index] ? 'checked' : ''} ${sitting ? 'disabled' : ''} />Без<br>взяток</label>` : ''}</div>`;
-    }).join('')}</div>${!isAdjust ? `<p class="field-hint" style="margin-bottom:18px">Очки за карты вместе с объявленными марьяжами. ${game.rules.boltsEnabled ? '«Без взяток» отмечайте отдельно — только так начисляется болт.' : 'Болты выключены. Отметки «Без взяток» сохранятся на случай смены правил.'}</p>` : ''}`}
+      return `<div class="points-row ${sitting ? 'sitting' : ''}" data-player="${index}"><label class="points-name" for="${isAdjust ? 'adjust' : 'points'}-${index}">${esc(name)}<span class="points-role" data-role-index="${index}">${isAdjust ? 'Изменение очков' : sitting ? 'Сдаёт, пропускает' : roundDraft.contractor === index ? 'Заказчик' : 'Защитник'}</span></label><input id="${isAdjust ? 'adjust' : 'points'}-${index}" name="${isAdjust ? 'adjust' : 'points'}-${index}" type="number" inputmode="${isAdjust ? 'text' : 'numeric'}" min="${isAdjust ? -1000 : 0}" max="${isAdjust ? 1000 : 400}" step="1" placeholder="—" value="${val(isAdjust ? roundDraft.adjustments[index] : roundDraft.points[index])}" ${sitting ? 'readonly aria-readonly="true"' : ''} required />${!sitting && !isAdjust && game.rules.boltsEnabled ? `<span class="auto-bolt" id="auto-bolt-${index}" hidden>Болт</span>` : ''}</div>`;
+    }).join('')}</div>${!isAdjust ? `<p class="field-hint" style="margin-bottom:18px">Очки за карты вместе с объявленными марьяжами. ${game.rules.boltsEnabled ? 'За 0 очков автоматически ставится болт.' : 'Болты выключены.'}</p>` : ''}`}
     <div id="round-preview" class="preview-panel" aria-live="polite" hidden></div><div class="field" style="margin-bottom:0"><label for="round-note">Заметка <span style="color:var(--muted);font-weight:400">· необязательно</span></label><input id="round-note" name="note" maxlength="200" autocomplete="off" placeholder="Чтобы вспомнить эту сдачу" value="${esc(roundDraft.note)}" /></div></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Отмена</button><button type="submit" class="button button-primary">${editing ? 'Сохранить изменения' : 'Записать результат'}</button></div></form>`);
   updateRoundPreview();
 }
@@ -271,12 +365,16 @@ function updateRoundPreview() {
   const game = store.activeGame;
   const base = { ...game, rounds: editRoundIndex < 0 ? game.rounds : game.rounds.slice(0, editRoundIndex) };
   const round = cleanRound(roundDraft);
+  if (round.type === 'play') round.points.forEach((value, i) => {
+    const marker = document.getElementById('auto-bolt-' + i);
+    if (marker) marker.hidden = value !== 0;
+  });
   const box = $('#round-preview'); if (!box) return;
   if (validateRound(base, round).length) { box.hidden = true; return; }
   const result = deriveGame({ ...base, rounds: [...base.rounds, round] });
   const row = result.rows.at(-1);
   box.hidden = false;
-  box.innerHTML = `<p class="preview-title">После записи</p>${game.players.map((name, index) => `<div class="preview-result"><span>${esc(name)}</span><span><strong class="${row.deltas[index] < 0 ? 'negative' : ''}">${signed(row.deltas[index])}</strong> <span style="color:var(--muted)">· всего ${fmt(row.scores[index])}</span></span></div>`).join('')}${row.notes.filter(note => note !== round.note).length ? `<p class="field-hint" style="padding:8px 0">${row.notes.filter(note => note !== round.note).map(esc).join('<br>')}</p>` : ''}`;
+  box.innerHTML = `<p class="preview-title">После записи</p>${game.players.map((name, index) => `<div class="preview-result" data-player="${index}"><span>${esc(name)}</span><span><strong class="${row.deltas[index] < 0 ? 'negative' : ''}">${signed(row.deltas[index])}</strong> <span style="color:var(--muted)">· всего ${fmt(row.scores[index])}</span></span></div>`).join('')}${row.notes.filter(note => note !== round.note).length ? `<p class="field-hint" style="padding:8px 0">${row.notes.filter(note => note !== round.note).map(esc).join('<br>')}</p>` : ''}`;
 }
 function saveRound() {
   readRoundForm();
@@ -291,9 +389,9 @@ function saveRound() {
 function ruleField(label, name, value, min, max, hint = '') { return `<div class="field"><label for="rule-${name}">${label}</label><input type="number" inputmode="numeric" id="rule-${name}" name="${name}" value="${value}" min="${min}" max="${max}" step="1" />${hint ? `<span class="field-hint">${hint}</span>` : ''}</div>`; }
 function openRules(rules = currentGame().rules, readOnly = false) {
   const game = currentGame();
-  showModal(`<form id="rules-form" novalidate>${modalHeader('Домашние правила', 'Настройте счёт так, как принято за вашим столом.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div><p class="static-tip">Это стартовый вариант правил. Проверьте его перед игрой.${game.rounds.length && !readOnly ? ' Изменения пересчитают всю текущую партию.' : ''}</p><fieldset ${readOnly ? 'disabled' : ''} style="border:0;padding:0;margin:20px 0 0;min-width:0"><div class="form-row">${ruleField('До скольких играем', 'target', rules.target, 100, 10000)}<div class="field"><label for="rule-rounding">Очки защитников</label><select id="rule-rounding" name="rounding">${[[5, 'Округлять до 5'], [10, 'Округлять до 10'], [1, 'Без округления']].map(([value, name]) => `<option value="${value}" ${rules.rounding === value ? 'selected' : ''}>${name}</option>`).join('')}</select></div></div><div class="rules-group"><label class="switch-row">Бочка<input type="checkbox" name="barrelEnabled" ${rules.barrelEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Порог бочки', 'barrelAt', rules.barrelAt, 1, 9999)}${ruleField('Попыток', 'barrelAttempts', rules.barrelAttempts, 1, 20)}</div><div class="form-row">${ruleField('Штраф за срыв', 'barrelPenalty', rules.barrelPenalty, 0, 1000)}<div class="field"><label for="rule-barrelAttemptMode">Когда идёт попытка</label><select id="rule-barrelAttemptMode" name="barrelAttemptMode"><option value="contract" ${rules.barrelAttemptMode === 'contract' ? 'selected' : ''}>При своём заказе</option><option value="everyRound" ${rules.barrelAttemptMode === 'everyRound' ? 'selected' : ''}>В каждой своей сдаче</option></select></div></div><p class="field-hint">При достижении бочки счёт фиксируется. Выход — успешный заказ до цели. До срыва минус за заказ не списывается. Сдающий вчетвером попытку пропускает.</p></div><div class="rules-group"><label class="switch-row">Болты<input type="checkbox" name="boltsEnabled" ${rules.boltsEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Штраф через болтов', 'boltEvery', rules.boltEvery, 1, 20)}${ruleField('Сколько списать', 'boltPenalty', rules.boltPenalty, 0, 1000)}</div><div class="field"><label for="rule-boltMode">Как считать болты</label><select id="rule-boltMode" name="boltMode"><option value="cumulative" ${rules.boltMode === 'cumulative' ? 'selected' : ''}>Накапливать за партию</option><option value="consecutive" ${rules.boltMode === 'consecutive' ? 'selected' : ''}>Только подряд</option></select></div><p class="field-hint">Болт ставится по отметке «Без взяток», в том числе заказчику. После штрафа счётчик обнуляется. Штраф может снять игрока с бочки.</p></div><div class="rules-group"><h3>Роспись</h3><p class="field-hint">У заказчика вычитается весь заказ. Каждый из двух защитников получает половину без округления. При заказе 200 заказчик теряет 200, а защитники получают по 100. Вчетвером сдающий пропускает сдачу. На бочке действуют её правила.</p></div>
+  showModal(`<form id="rules-form" novalidate>${modalHeader('Домашние правила', 'Настройте счёт так, как принято за вашим столом.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div><p class="static-tip">Это стартовый вариант правил. Проверьте его перед игрой.${game.rounds.length && !readOnly ? ' Изменения пересчитают всю текущую партию.' : ''}</p><fieldset ${readOnly ? 'disabled' : ''} style="border:0;padding:0;margin:20px 0 0;min-width:0"><div class="form-row">${ruleField('До скольких играем', 'target', rules.target, 100, 10000)}<div class="field"><label for="rule-rounding">Очки защитников</label><select id="rule-rounding" name="rounding">${[[5, 'Округлять до 5'], [10, 'Округлять до 10'], [1, 'Без округления']].map(([value, name]) => `<option value="${value}" ${rules.rounding === value ? 'selected' : ''}>${name}</option>`).join('')}</select></div></div><div class="rules-group"><label class="switch-row">Бочка<input type="checkbox" name="barrelEnabled" ${rules.barrelEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Порог бочки', 'barrelAt', rules.barrelAt, 1, 9999)}${ruleField('Попыток', 'barrelAttempts', rules.barrelAttempts, 1, 20)}</div><div class="form-row">${ruleField('Штраф за срыв', 'barrelPenalty', rules.barrelPenalty, 0, 1000)}<div class="field"><label for="rule-barrelAttemptMode">Когда идёт попытка</label><select id="rule-barrelAttemptMode" name="barrelAttemptMode"><option value="contract" ${rules.barrelAttemptMode === 'contract' ? 'selected' : ''}>При своём заказе</option><option value="everyRound" ${rules.barrelAttemptMode === 'everyRound' ? 'selected' : ''}>В каждой своей сдаче</option></select></div></div><p class="field-hint">При достижении бочки счёт фиксируется. Выход — успешный заказ до цели. До срыва минус за заказ не списывается. Сдающий вчетвером попытку пропускает.</p></div><div class="rules-group"><label class="switch-row">Болты<input type="checkbox" name="boltsEnabled" ${rules.boltsEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Болтов до штрафа', 'boltEvery', rules.boltEvery, 1, 20)}${ruleField('Сколько списать', 'boltPenalty', rules.boltPenalty, 0, 1000)}</div><div class="field"><label for="rule-boltMode">Как считать болты</label><select id="rule-boltMode" name="boltMode"><option value="cumulative" ${rules.boltMode === 'cumulative' ? 'selected' : ''}>Накапливать за партию</option><option value="consecutive" ${rules.boltMode === 'consecutive' ? 'selected' : ''}>Только подряд</option></select></div><p class="field-hint">Болт начисляется за 0 введённых очков, в том числе заказчику. Пропуск, роспись и корректировка не дают болт. После штрафа счётчик обнуляется. Штраф может снять игрока с бочки.</p></div><div class="rules-group"><h3>Роспись</h3><p class="field-hint">У заказчика вычитается весь заказ. Каждый из двух защитников получает половину без округления. При заказе 200 заказчик теряет 200, а защитники получают по 100. Вчетвером сдающий пропускает сдачу. На бочке действуют её правила.</p></div>
     <div class="rules-group"><h3>Самосвал · 555 → 0</h3><p class="field-hint">Если после сдачи, штрафов или корректировки у игрока ровно 555 очков, его счёт обнуляется. Если он перескочил через 555, очки сохраняются.</p></div>
-    ${game.rules.rospisReward !== undefined && game.rounds.some(round => round.scoringVersion !== 2) ? `<p class="static-tip">Сдачи до обновления сохранены по прежним правилам. В них защитникам при росписи начислялось по ${fmt(game.rules.rospisReward)}, а сброс на 555 не действовал.</p>` : ''}</fieldset><details><summary>Как считаются очки</summary><div class="rules-explanation"><ul><li>Выполненный заказ: заказчик получает ровно сумму заказа. Недобор: теряет эту сумму.</li><li>Защитникам начисляются набранные очки вместе с марьяжами, округлённые по выбранному правилу. Ровно половина шага округляется вверх.</li><li>Бочка не позволяет перескочить сразу к победе: сначала счёт фиксируется на пороге.</li><li>На бочке очки защитника заморожены. Успешный заказ, которого недостаточно для победы, тоже расходует попытку.</li><li>Роспись не меняет счётчики болтов. Вчетвером сдающий не получает очки, болты и попытки.</li><li>Ручная корректировка тоже учитывает бочку. Исправление старой сдачи пересчитывает всю историю.</li><li>Золотой кон и особые бонусы сдающему можно записать корректировкой.</li></ul></div></details></div><div class="modal-actions">${readOnly ? '<button type="button" class="button button-primary" data-action="close-modal">Понятно</button>' : '<button type="button" class="button button-quiet" data-action="reset-rules">Начальные</button><button type="submit" class="button button-primary">Применить правила</button>'}</div></form>`);
+    ${game.rules.rospisReward !== undefined && game.rounds.some(round => round.scoringVersion === undefined) ? `<p class="static-tip">Сдачи до обновления сохранены по прежним правилам. В них защитникам при росписи начислялось по ${fmt(game.rules.rospisReward)}, а сброс на 555 не действовал.</p>` : ''}</fieldset><details><summary>Как считаются очки</summary><div class="rules-explanation"><ul><li>Выполненный заказ: заказчик получает ровно сумму заказа. Недобор: теряет эту сумму.</li><li>Защитникам начисляются набранные очки вместе с марьяжами, округлённые по выбранному правилу. Ровно половина шага округляется вверх.</li><li>Бочка не позволяет перескочить сразу к победе: сначала счёт фиксируется на пороге.</li><li>На бочке очки защитника заморожены. Успешный заказ, которого недостаточно для победы, тоже расходует попытку.</li><li>Роспись не меняет счётчики болтов. Вчетвером сдающий не получает очки, болты и попытки.</li><li>Ручная корректировка тоже учитывает бочку. Исправление старой сдачи пересчитывает всю историю.</li><li>Золотой кон и особые бонусы сдающему можно записать корректировкой.</li></ul></div></details></div><div class="modal-actions">${readOnly ? '<button type="button" class="button button-primary" data-action="close-modal">Понятно</button>' : '<button type="button" class="button button-quiet" data-action="reset-rules">Начальные</button><button type="submit" class="button button-primary">Применить правила</button>'}</div></form>`);
 }
 function saveRules() {
   const data = new FormData($('#rules-form'));
@@ -336,6 +434,7 @@ function confirmImport() {
   if (archived.size > 200) { showErrors(['После объединения получилось больше 200 партий. Сначала сохраните копию и освободите место в истории.']); return; }
   const next = { version: 1, activeGame: copy(importDraft.activeGame), games: [...archived.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), lastBackupAt: store.lastBackupAt };
   currentView = 'game'; archiveId = null;
+  stopSharing();
   commit(next, 'Партии восстановлены', { discardRecovery: true });
 }
 function resumeGame(id) {
@@ -351,7 +450,7 @@ function resumeGame(id) {
 }
 function showRoundDetails(id) {
   const game = currentGame(), row = deriveGame(game).rows.find(item => item.id === id); if (!row) return;
-  showModal(`${modalHeader('Запись в журнале')}<div class="modal-body"><div class="preview-panel">${game.players.map((name, index) => `<div class="preview-result"><span>${esc(name)}</span><strong>${signed(row.deltas[index])} · ${fmt(row.scores[index])}</strong></div>`).join('')}</div><p class="static-tip">${row.notes.length ? row.notes.map(esc).join('<br>') : 'Дополнительных событий нет.'}</p></div><div class="modal-actions"><button class="button button-primary" data-action="close-modal">Понятно</button></div>`);
+  showModal(`${modalHeader('Запись в журнале')}<div class="modal-body"><div class="preview-panel">${game.players.map((name, index) => `<div class="preview-result" data-player="${index}"><span>${esc(name)}</span><strong>${signed(row.deltas[index])} · ${fmt(row.scores[index])}</strong></div>`).join('')}</div><p class="static-tip">${row.notes.length ? row.notes.map(esc).join('<br>') : 'Дополнительных событий нет.'}</p></div><div class="modal-actions"><button class="button button-primary" data-action="close-modal">Понятно</button></div>`);
 }
 async function showInstall() {
   try { if (await installApp()) return; } catch { /* Safari uses the instructions below. */ }
@@ -392,6 +491,11 @@ document.addEventListener('click', event => {
   else if (action === 'view-game') { archiveId = target.dataset.id === store.activeGame.id ? null : target.dataset.id; currentView = 'game'; render(); window.scrollTo({ top: 0 }); }
   else if (action === 'resume') resumeGame(target.dataset.id);
   else if (action === 'delete-game') askConfirm('Удалить эту партию?', 'Она исчезнет из истории на этом устройстве. Восстановить её получится только из скачанной резервной копии.', 'Удалить партию', () => { const next = copy(store); next.games = next.games.filter(game => game.id !== target.dataset.id); commit(next, 'Партия удалена'); }, true);
+  else if (action === 'show-share') showSharing();
+  else if (action === 'start-share') startSharing(target);
+  else if (action === 'share-copy') copyInvitation();
+  else if (action === 'share-send') sendInvitation();
+  else if (action === 'stop-share') { stopSharing(); closeModal(true); toast('Показ остановлен'); }
   else if (action === 'install') showInstall();
   else if (action === 'update') {
     if (storageIssue) { toast('Сначала скачайте резервную копию: сейчас браузер не сохраняет партию. Обновление отложено.', true); return; }
@@ -408,7 +512,6 @@ document.addEventListener('submit', event => {
 document.addEventListener('input', event => {
   if (modal.contains(event.target)) dialogDirty = true;
   if (event.target.closest('#round-form')) {
-    if (event.target.name?.startsWith('no-tricks-') && event.target.checked) { const index = event.target.name.split('-').at(-1); $(`#points-${index}`).value = '0'; }
     readRoundForm();
     if (event.target.name === 'contractor') document.querySelectorAll('[data-role-index]').forEach(node => { const index = Number(node.dataset.roleIndex); node.textContent = store.activeGame.players.length === 4 && roundDraft.dealer === index ? 'Сдаёт, пропускает' : index === roundDraft.contractor ? 'Заказчик' : 'Защитник'; });
     updateRoundPreview();

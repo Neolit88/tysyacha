@@ -7,3 +7,86 @@
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;clip-path:inset(50%);border:0}.player-score.score-long{font-size:3.2rem}.player-score.score-verylong{font-size:2.25rem}
 @media(max-width:540px){.player-score.score-long{font-size:2rem}.player-score.score-verylong{font-size:1.2rem}}
+
+/* Seat colours stay the same in the form, the ledger and the shared view. */
+[data-player="0"]{--seat:#96e9db;--felt:#15594e;--accent:#106250;--wash:#e7f7f2}
+[data-player="1"]{--seat:#ffb5a8;--felt:#743b40;--accent:#983f36;--wash:#fff0eb}
+[data-player="2"]{--seat:#a6d8ff;--felt:#294e75;--accent:#245d97;--wash:#edf5ff}
+[data-player="3"]{--seat:#ffda8b;--felt:#6c4a20;--accent:#855015;--wash:#fff5da}
+.players-grid,.players-grid.four{gap:9px;padding:14px 16px 18px}
+.players-grid .player-card{display:flex;flex-direction:column;background:var(--felt);border:0;border-radius:13px;box-shadow:inset 0 3px var(--seat);padding:16px}
+.player-card .player-name,.player-card .score-unit,.player-card .player-meta{color:#fff}
+.player-card .player-name{font-weight:600}
+.player-card[data-player] .player-suit,.player-card .player-delta:not(.negative){color:var(--seat)}
+.player-card[data-player] .progress-fill{background:var(--seat)}
+.player-card .player-score.negative,.player-card .player-delta.negative{color:#ffded7}
+.player-card .player-score{margin-top:5px}
+.player-card .progress-track{margin-top:auto;background:#ffffff30}
+.player-meta{align-content:flex-start;align-items:center;margin-bottom:12px;gap:4px 8px}
+.bolt-counter{display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;order:-1;line-height:1.55;font-variant-numeric:tabular-nums}
+.bolt-dots{display:inline-flex;gap:4px}
+.bolt-dot{display:block;width:9px;height:9px;border-radius:50%;border:1.5px solid var(--seat)}
+.bolt-dot.filled{background:var(--seat)}
+.bolt-reset{display:block;font-size:.7rem;line-height:1.35;font-weight:600;margin-top:3px;color:#a02f2a}
+.player-meta .bolt-reset{color:white;margin:0}
+.ledger-table th[data-player]{background:var(--wash);color:var(--accent);box-shadow:inset 0 -3px var(--accent);font-weight:700}
+.ledger-table td[data-player]{background:linear-gradient(#ffffffa8,#ffffffa8),var(--wash);color:var(--accent)}
+.ledger-table .running-total{color:#5d6c66}
+.watch-table th:last-child,.watch-table td:last-child{width:auto}
+.ledger-bolt,.auto-bolt{display:block;width:fit-content;margin:4px 0 0 auto;padding:2px 6px;border-radius:5px;color:var(--accent);background:var(--wash);font-size:.72rem;font-weight:650;white-space:nowrap;line-height:1.4;border:1px solid currentColor}
+.ledger-bolt.penalty{color:#9e2622;background:#ffede8}
+.points-row[data-player]{grid-template-columns:minmax(0,1fr) 100px;position:relative;background:var(--wash);border-color:transparent;border-left:4px solid var(--accent)}
+.points-name,.history-player[data-player] span:first-child,.setup-name[data-player]>span,.preview-result[data-player]>span:first-child{color:var(--accent);font-weight:600}
+.points-role{color:#515f5b}
+.points-row .auto-bolt{position:absolute;right:126px;margin:0;background:#fff}
+.points-row:has(.auto-bolt:not([hidden])) .points-name{padding-right:54px}
+.scoreboard-bottom{flex-wrap:wrap}
+.scoreboard-bottom [data-action=show-share]{color:var(--lime);font-weight:600}
+#share-indicator[data-state=live]:before,#connection:before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;background:currentColor;border-radius:100%}
+#share-indicator[data-state=offline]{color:#ffb9ab}
+.share-body,.share-info{display:grid;gap:14px;font-size:.95rem;line-height:1.55}
+.share-body{text-align:center;padding-top:16px}
+.share-info p{margin:0}
+#share-status{font-size:.9rem;font-weight:600}
+.share-qr svg{display:block;margin:4px auto;width:min(100%,280px);height:auto}
+#share-link{border:1px solid var(--line);border-radius:8px;width:100%;padding:10px;font-size:1rem;background:#f8faf8;color:#40534a}
+.share-tools{display:flex;gap:10px;justify-content:center;margin:12px 0}
+.share-tools button{font-size:.875rem;flex:1;padding:8px}
+.watch-frame{max-width:1060px;padding-bottom:30px}
+.watch-label{color:var(--green);font-size:.875rem;font-weight:600;background:#e2edde;border-radius:14px;padding:6px 12px}
+.watch-frame .scoreboard-top{overflow-wrap:anywhere;flex-wrap:wrap}
+#connection[data-state=live]{color:#227153}
+#connection[data-state=waiting]{color:#895518}
+@media(min-width:801px) and (max-width:1100px){
+  .players-grid.four{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .player-card .player-score{font-size:clamp(2rem,4.4vw,3rem)}
+  .player-card .player-score.score-long{font-size:2rem}
+  .players-grid .player-card{padding:14px 10px 12px}
+  .ledger-table th,.ledger-table td{padding-left:9px;padding-right:9px}
+}
+@media(max-width:800px){
+  .players-grid .player-card,.players-grid.four .player-card{padding:15px 11px 12px}
+  .player-card .score-unit{display:none}
+  .player-card .player-score,.players-grid.four .player-score{font-size:clamp(1.85rem,7.3vw,3.8rem)}
+  .player-card .player-score.score-long{font-size:clamp(1.45rem,5.2vw,2.7rem)}
+  .player-card .player-score.score-verylong{font-size:clamp(1rem,3.4vw,1.9rem)}
+}
+@media(max-width:540px){
+  .players-grid,.players-grid.four{gap:6px;padding:11px 9px 13px}
+  .players-grid .player-card,.players-grid.four .player-card{padding:11px 8px;border-radius:10px}
+  .player-name{font-size:.8125rem}
+  .player-top{gap:2px}
+  .player-card .player-score{font-size:clamp(1.55rem,8vw,2.6rem)}
+  .bolt-counter{gap:3px 5px}
+  .bolt-dot{width:7px;height:7px}
+  .bolt-dots{gap:3px}
+  .scoreboard-bottom{padding:10px 13px;gap:5px 10px}
+  .scoreboard-bottom>span:first-child{flex-basis:100%}
+  .scoreboard-bottom button{min-height:36px}
+  .ledger-table th,.ledger-table td{padding-left:6px;padding-right:6px}
+  .ledger-bolt{font-size:.625rem;padding:2px 4px}
+  .bolt-reset{font-size:.625rem}
+  .round-note{max-width:78px}
+  .points-row[data-player]{grid-template-columns:minmax(0,1fr) 78px}
+  .points-row .auto-bolt{right:99px}
+}

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="theme-color" content="#183e32">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src https://kv.valkeyrie.com; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Тысяча · Табло зрителя</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./watch.js"></script>
+</head>
+<body>
+  <div class="app-frame watch-frame">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">♠</span><span class="brand-word">Тысяча</span></div>
+      <span class="watch-label">Только просмотр</span>
+    </header>
+    <main id="main">
+      <div class="page-heading">
+        <div>
+          <div class="eyebrow">Общий стол</div>
+          <h1>Табло зрителя</h1>
+          <p id="connection" role="status" class="subtitle">Подключаемся…</p>
+        </div>
+        <button id="refresh" class="button button-outline button-small" hidden>Обновить</button>
+      </div>
+      <div id="board" aria-live="polite"></div>
+      <noscript>Чтобы смотреть счёт, включите JavaScript в браузере.</noscript>
+    </main>
+  </div>
+</body>
+</html>

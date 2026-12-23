@@ -12,7 +12,7 @@ export const DEFAULT_RULES = Object.freeze({
   barrelAttemptMode: 'contract',
   boltsEnabled: true,
   boltEvery: 3,
-  boltPenalty: 120,
+  boltPenalty: 100,
   boltMode: 'cumulative',
 });
 
@@ -45,6 +45,8 @@ function rulesErrors(rules) {
 function gameShapeErrors(game) {
   if (!isRecord(game)) return ['Не удалось прочитать партию.'];
   const errors = [];
+  if (game.scoringVersion !== undefined && game.scoringVersion !== 3) errors.push('Неизвестная версия правил партии.');
+  if (game.legacyBoltPenalty !== undefined && !isInt(game.legacyBoltPenalty, 0, 1000)) errors.push('Некорректный прежний штраф за болты.');
   if (!validId(game.id)) errors.push('Некорректный идентификатор партии.');
   if (typeof game.createdAt !== 'string' || !Number.isFinite(Date.parse(game.createdAt))) {
     errors.push('Некорректная дата партии.');
@@ -70,7 +72,7 @@ function roundShapeErrors(game, round, dealer, usedIds) {
   if (!isRecord(round)) return ['Некорректная запись сдачи.'];
   const errors = [];
   const count = game.players.length;
-  if (round.scoringVersion !== undefined && round.scoringVersion !== 2) errors.push('Неизвестная версия правил сдачи.');
+  if (round.scoringVersion !== undefined && ![2, 3].includes(round.scoringVersion)) errors.push('Неизвестная версия правил сдачи.');
   if (!validId(round.id)) errors.push('Некорректный идентификатор записи.');
   else if (usedIds.has(round.id)) errors.push('Идентификаторы записей не должны повторяться.');
   if (round.note !== undefined && (typeof round.note !== 'string' || round.note.length > 200)) {
@@ -149,7 +151,9 @@ function enterBarrel(game, state, index, notes) {
 
 function applyRound(game, round, state) {
   const { rules, players } = game;
-  const legacy = rules.rospisReward !== undefined && round.scoringVersion !== 2;
+  const legacy = rules.rospisReward !== undefined && round.scoringVersion === undefined;
+  const manualBolts = legacy || round.scoringVersion === 2;
+  const boltEvents = Array(players.length).fill(null);
   const before = state.scores.slice();
   const notes = [];
   if (round.note) notes.push(round.note);
@@ -204,18 +208,22 @@ function applyRound(game, round, state) {
       }
 
       if (round.type === 'play' && rules.boltsEnabled) {
-        if (round.noTricks?.[index]) {
-          state.bolts[index] += 1;
-          if (state.bolts[index] >= rules.boltEvery) {
+        // Check raw points. Rounding, the barrel and penalties can all produce zero deltas.
+        if (manualBolts ? round.noTricks?.[index] : round.points[index] === 0) {
+          const count = ++state.bolts[index];
+          const amount = manualBolts ? game.legacyBoltPenalty ?? rules.boltPenalty : rules.boltPenalty;
+          const penalty = count >= rules.boltEvery ? amount : null;
+          boltEvents[index] = { count, penalty };
+          if (penalty !== null) {
             state.bolts[index] = 0;
-            state.scores[index] -= rules.boltPenalty;
-            notes.push(`${name}: штраф за ${rules.boltEvery} болта, −${rules.boltPenalty}.`);
+            state.scores[index] -= penalty;
+            notes.push(`${name}: болт ${count} из ${rules.boltEvery}, штраф −${penalty}. Счётчик обнулён.`);
             if (state.barrels[index] !== null && state.scores[index] < rules.barrelAt) {
               state.barrels[index] = null;
               notes.push(`${name}: штраф снимает с бочки.`);
             }
           } else {
-            notes.push(`${name}: болт ${state.bolts[index]} из ${rules.boltEvery}.`);
+            notes.push(`${name}: болт ${count} из ${rules.boltEvery}.`);
           }
         } else if (rules.boltMode === 'consecutive') {
           state.bolts[index] = 0;
@@ -249,6 +257,7 @@ function applyRound(game, round, state) {
     deltas: state.scores.map((score, index) => score - before[index]),
     scores: state.scores.slice(),
     bolts: state.bolts.slice(),
+    boltEvents,
     barrels: state.barrels.map(barrel => barrel ? { ...barrel } : null),
     resets,
     notes,
@@ -273,8 +282,21 @@ function replay(game) {
   return { errors: [], state, usedIds };
 }
 
+// Upgrade validated saves once. Preserve the old penalty for replay and never
+// mistake a deliberately selected 120 in a new game for the previous default.
+export function upgradeBoltRules(game) {
+  if (game.scoringVersion === 3) return game;
+  const updated = { ...game, scoringVersion: 3 };
+  if (game.rules.boltPenalty === 120) {
+    updated.legacyBoltPenalty = game.rules.boltPenalty;
+    updated.rules = { ...game.rules, boltPenalty: DEFAULT_RULES.boltPenalty };
+  }
+  return updated;
+}
+
 export function createGame(names, rules = {}) {
   const game = {
+    scoringVersion: 3,
     id: globalThis.crypto?.randomUUID?.() ?? `game-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     createdAt: new Date().toISOString(),
     players: Array.isArray(names) ? names.map(name => typeof name === 'string' ? name.trim() : name) : names,
