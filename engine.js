@@ -2,6 +2,7 @@
  * Scorekeeper for a configurable household variant of Thousand.
  * All state is rebuilt from the journal; no function mutates its arguments.
  */
+export const SCORING_VERSION = 4;
 export const DEFAULT_RULES = Object.freeze({
   target: 1000,
   rounding: 5,
@@ -9,7 +10,7 @@ export const DEFAULT_RULES = Object.freeze({
   barrelAt: 880,
   barrelAttempts: 3,
   barrelPenalty: 120,
-  barrelAttemptMode: 'contract',
+  barrelAttemptMode: 'everyRound',
   boltsEnabled: true,
   boltEvery: 3,
   boltPenalty: 100,
@@ -45,7 +46,8 @@ function rulesErrors(rules) {
 function gameShapeErrors(game) {
   if (!isRecord(game)) return ['Не удалось прочитать партию.'];
   const errors = [];
-  if (game.scoringVersion !== undefined && game.scoringVersion !== 3) errors.push('Неизвестная версия правил партии.');
+  if (game.scoringVersion !== undefined && ![3, SCORING_VERSION].includes(game.scoringVersion)) errors.push('Неизвестная версия правил партии.');
+  if (game.legacyBarrelMode !== undefined && !['contract', 'everyRound'].includes(game.legacyBarrelMode)) errors.push('Неизвестный прежний режим бочки.');
   if (game.legacyBoltPenalty !== undefined && !isInt(game.legacyBoltPenalty, 0, 1000)) errors.push('Некорректный прежний штраф за болты.');
   if (!validId(game.id)) errors.push('Некорректный идентификатор партии.');
   if (typeof game.createdAt !== 'string' || !Number.isFinite(Date.parse(game.createdAt))) {
@@ -72,7 +74,7 @@ function roundShapeErrors(game, round, dealer, usedIds) {
   if (!isRecord(round)) return ['Некорректная запись сдачи.'];
   const errors = [];
   const count = game.players.length;
-  if (round.scoringVersion !== undefined && ![2, 3].includes(round.scoringVersion)) errors.push('Неизвестная версия правил сдачи.');
+  if (round.scoringVersion !== undefined && ![2, 3, SCORING_VERSION].includes(round.scoringVersion)) errors.push('Неизвестная версия правил сдачи.');
   if (!validId(round.id)) errors.push('Некорректный идентификатор записи.');
   else if (usedIds.has(round.id)) errors.push('Идентификаторы записей не должны повторяться.');
   if (round.note !== undefined && (typeof round.note !== 'string' || round.note.length > 200)) {
@@ -125,6 +127,8 @@ function initialState(count) {
     scores: Array(count).fill(0),
     bolts: Array(count).fill(0),
     barrels: Array(count).fill(null),
+    barrelNumbers: Array(count).fill(0),
+    barrelFalls: Array(count).fill(0),
     rows: [],
     winner: null,
     winners: [],
@@ -141,11 +145,52 @@ function copyRound(round) {
   return copy;
 }
 
-function enterBarrel(game, state, index, notes) {
+function enterBarrel(game, state, index, events) {
   if (game.rules.barrelEnabled && state.barrels[index] === null && state.scores[index] >= game.rules.barrelAt) {
     state.scores[index] = game.rules.barrelAt;
     state.barrels[index] = { attempts: 0 };
-    notes.push(`${game.players[index]}: бочка, ${game.rules.barrelAt} очков.`);
+    const number = state.barrelFalls[index] % 3 + 1;
+    state.barrelNumbers[index] = number;
+    events.push(['entry', number]);
+  }
+}
+
+// Turns on this barrel and falls over the entire game are independent counters.
+function playBarrel(game, round, state, index, events, modern, fulfilled) {
+  const { rules } = game;
+  const barrel = state.barrels[index];
+  const number = state.barrelNumbers[index];
+  const own = round.contractor === index;
+  const mode = modern ? rules.barrelAttemptMode : game.legacyBarrelMode ?? rules.barrelAttemptMode;
+  if (!own && mode !== 'everyRound') {
+    events.push(['wait', number, barrel.attempts + 1]);
+    return;
+  }
+  const turn = ++barrel.attempts;
+  const needed = rules.target - state.scores[index];
+  if (own && fulfilled && round.bid >= needed) {
+    state.scores[index] += round.bid;
+    state.barrels[index] = null;
+    events.push(['win', number, turn]);
+    return;
+  }
+  if (own) {
+    if (round.type === 'rospis') events.push(['rospis', 0]);
+    else if (!fulfilled) events.push(['miss', round.bid, round.points[index], 0]);
+    else events.push(['short', needed, round.points[index]]);
+  }
+  const failed = own && (!fulfilled || round.points[index] < needed);
+  if (turn < rules.barrelAttempts && !(modern && failed)) {
+    events.push(['turn', number, turn]);
+    return;
+  }
+  state.barrels[index] = null;
+  state.barrelFalls[index]++;
+  if (modern && number === 3) {
+    events.push(['zero', number, turn]);
+  } else {
+    state.scores[index] -= rules.barrelPenalty;
+    events.push(['fall', number, turn, rules.barrelPenalty]);
   }
 }
 
@@ -153,7 +198,9 @@ function applyRound(game, round, state) {
   const { rules, players } = game;
   const legacy = rules.rospisReward !== undefined && round.scoringVersion === undefined;
   const manualBolts = legacy || round.scoringVersion === 2;
+  const modern = !legacy && (round.scoringVersion ?? game.scoringVersion) === SCORING_VERSION;
   const boltEvents = Array(players.length).fill(null);
+  const events = players.map(() => []);
   const before = state.scores.slice();
   const notes = [];
   if (round.note) notes.push(round.note);
@@ -162,20 +209,21 @@ function applyRound(game, round, state) {
   if (round.type === 'adjust') {
     round.adjustments.forEach((delta, index) => {
       if (delta === 0) return;
-      const wasOnBarrel = state.barrels[index] !== null;
+      events[index].push(['adjust', delta]);
+      const barrel = state.barrels[index];
       state.scores[index] += delta;
-      if (wasOnBarrel) {
+      if (barrel) {
         if (state.scores[index] < rules.barrelAt) {
           state.barrels[index] = null;
-          notes.push(`${players[index]}: корректировка снимает с бочки.`);
+          events[index].push(['editOff', state.barrelNumbers[index], barrel.attempts + 1]);
         } else if (state.scores[index] >= rules.target) {
           state.barrels[index] = null;
         } else {
           state.scores[index] = rules.barrelAt;
-          notes.push(`${players[index]}: счёт остаётся на бочке.`);
+          events[index].push(['wait', state.barrelNumbers[index], barrel.attempts + 1]);
         }
       } else {
-        enterBarrel(game, state, index, notes);
+        enterBarrel(game, state, index, events[index]);
       }
     });
   } else {
@@ -183,28 +231,23 @@ function applyRound(game, round, state) {
     players.forEach((name, index) => {
       if (isSittingOut(index)) return;
       const isContractor = index === round.contractor;
-      const barrel = state.barrels[index];
-      if (barrel !== null) {
-        if (isContractor && fulfilled && state.scores[index] + round.bid >= rules.target) {
-          state.scores[index] += round.bid;
-          state.barrels[index] = null;
-          notes.push(`${name}: заказ выполнен, выход с бочки.`);
-        } else if (rules.barrelAttemptMode === 'everyRound' || isContractor) {
-          barrel.attempts += 1;
-          if (barrel.attempts >= rules.barrelAttempts) {
-            state.scores[index] = rules.barrelAt - rules.barrelPenalty;
-            state.barrels[index] = null;
-            notes.push(`${name}: ${rules.barrelAttempts} попытки на бочке исчерпаны, −${rules.barrelPenalty}.`);
-          } else {
-            notes.push(`${name}: попытка на бочке ${barrel.attempts} из ${rules.barrelAttempts}.`);
-          }
-        }
+      const reasons = events[index];
+      if (state.barrels[index]) {
+        playBarrel(game, round, state, index, reasons, modern, fulfilled);
       } else {
         let delta;
-        if (round.type === 'rospis') delta = isContractor ? -round.bid : (legacy ? rules.rospisReward : round.bid / 2);
-        else delta = isContractor ? (fulfilled ? round.bid : -round.bid) : Math.round(round.points[index] / rules.rounding) * rules.rounding;
+        if (round.type === 'rospis') {
+          delta = isContractor ? -round.bid : (legacy ? rules.rospisReward : round.bid / 2);
+          if (isContractor) reasons.push(['rospis', round.bid]);
+        } else if (isContractor) {
+          delta = fulfilled ? round.bid : -round.bid;
+          if (!fulfilled) reasons.push(['miss', round.bid, round.points[index], round.bid]);
+        } else {
+          delta = Math.round(round.points[index] / rules.rounding) * rules.rounding;
+          if (delta === 0 && round.points[index]) reasons.push(['roundZero', round.points[index]]);
+        }
         state.scores[index] += delta;
-        enterBarrel(game, state, index, notes);
+        enterBarrel(game, state, index, reasons);
       }
 
       if (round.type === 'play' && rules.boltsEnabled) {
@@ -219,16 +262,23 @@ function applyRound(game, round, state) {
             state.scores[index] -= penalty;
             notes.push(`${name}: болт ${count} из ${rules.boltEvery}, штраф −${penalty}. Счётчик обнулён.`);
             if (state.barrels[index] !== null && state.scores[index] < rules.barrelAt) {
+              const number = state.barrelNumbers[index];
+              const turn = Math.max(1, state.barrels[index].attempts);
+              reasons.push(['fine', number, turn]);
+              state.barrelFalls[index]++;
+              if (modern && number === 3) reasons.push(['zero', number, turn]);
               state.barrels[index] = null;
-              notes.push(`${name}: штраф снимает с бочки.`);
             }
           } else {
             notes.push(`${name}: болт ${count} из ${rules.boltEvery}.`);
           }
         } else if (rules.boltMode === 'consecutive') {
+          if (state.bolts[index]) reasons.push(['clear', state.bolts[index]]);
           state.bolts[index] = 0;
         }
       }
+      // A third fall always ends at zero, even if a bolt was also charged.
+      if (reasons.some(([kind]) => kind === 'zero')) state.scores[index] = 0;
     });
     state.roundCount += 1;
     state.dealer = state.roundCount % players.length;
@@ -258,6 +308,7 @@ function applyRound(game, round, state) {
     scores: state.scores.slice(),
     bolts: state.bolts.slice(),
     boltEvents,
+    events,
     barrels: state.barrels.map(barrel => barrel ? { ...barrel } : null),
     resets,
     notes,
@@ -285,18 +336,25 @@ function replay(game) {
 // Upgrade validated saves once. Preserve the old penalty for replay and never
 // mistake a deliberately selected 120 in a new game for the previous default.
 export function upgradeBoltRules(game) {
-  if (game.scoringVersion === 3) return game;
-  const updated = { ...game, scoringVersion: 3 };
-  if (game.rules.boltPenalty === 120) {
+  if (game.scoringVersion === SCORING_VERSION) return game;
+  const updated = {
+    ...game,
+    scoringVersion: SCORING_VERSION,
+    legacyBarrelMode: game.rules.barrelAttemptMode,
+    rules: { ...game.rules, barrelAttemptMode: DEFAULT_RULES.barrelAttemptMode },
+    rounds: game.rounds.map(round => round.scoringVersion === undefined && game.rules.rospisReward === undefined
+      ? { ...round, scoringVersion: 3 } : round),
+  };
+  if (game.scoringVersion === undefined && game.rules.boltPenalty === 120) {
     updated.legacyBoltPenalty = game.rules.boltPenalty;
-    updated.rules = { ...game.rules, boltPenalty: DEFAULT_RULES.boltPenalty };
+    updated.rules.boltPenalty = DEFAULT_RULES.boltPenalty;
   }
   return updated;
 }
 
 export function createGame(names, rules = {}) {
   const game = {
-    scoringVersion: 3,
+    scoringVersion: SCORING_VERSION,
     id: globalThis.crypto?.randomUUID?.() ?? `game-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     createdAt: new Date().toISOString(),
     players: Array.isArray(names) ? names.map(name => typeof name === 'string' ? name.trim() : name) : names,

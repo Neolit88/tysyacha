@@ -87,7 +87,6 @@
 .board-focus .player-card .player-score.score-verylong { font-size: 3vw; font-size: min(15cqw, 17dvh); }
 .board-focus .player-meta, .board-focus .player-delta,
 .board-focus .player-meta .bolt-reset { font-size: clamp(.8rem, 2.6vmin, 2rem); margin: 0; }
-.board-focus .bolt-dot { width: .55em; height: .55em; }
 .board-focus .player-card .progress-track { margin-top: 10px; }
 @media (max-width: 720px), (max-height: 500px) {
   .board-focus .watch-title:has([data-state=live]) { display: none; }
@@ -119,4 +118,19 @@
   .board-focus .players-grid .player-card { padding: 8px 10px; gap: 1px; }
   .board-focus .player-meta { gap: 0 6px; }
   .board-focus .player-card .progress-track { margin-top: 1px; }
+}
+.board-focus .bolt-icon { width: clamp(26px, 6vmin, 80px); height: auto; }
+.board-focus .barrel-score {
+  min-height: 0;
+  flex-flow: column nowrap;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+.board-focus .barrel-icon { width: min(41cqw, 16dvh); }
+.board-focus .barrel-caption { font-size: clamp(.8rem, min(12cqw, 4dvh), 3rem); }
+@media (orientation: portrait) {
+  .board-focus .barrel-score { flex-direction: row; justify-content: flex-end; gap: 4px; }
+  .board-focus .barrel-icon { width: min(18cqw, 11dvh); }
+  .board-focus .barrel-caption { font-size: clamp(.75rem, min(4.5cqw, 3.5dvh), 2.5rem); }
 }

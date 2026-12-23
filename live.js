@@ -8,6 +8,23 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 export const STALE_MS = 150_000;
 const LIMIT = 2000;
+const PACKET_LIMIT = 1400; // Reserve space for the envelope and Base64.
+
+// Only known event codes and their numeric arguments cross the spectator link.
+// The labels are rendered on the viewer, never copied from journal notes.
+const eventArguments = {
+  miss: 3, rospis: 1, adjust: 1, entry: 1, turn: 2, wait: 2, win: 2, fall: 3,
+  zero: 2, fine: 2, editOff: 2, short: 2, clear: 1, roundZero: 1,
+};
+const barrelEvents = new Set(['entry', 'turn', 'wait', 'win', 'fall', 'zero', 'fine', 'editOff']);
+const int = x => Number.isSafeInteger(x) && x >= 0;
+function isScoreEvent(event) {
+  if (!Array.isArray(event)) return false;
+  const [code, ...values] = event;
+  return typeof code === 'string' && Object.hasOwn(eventArguments, code)
+    && values.length === eventArguments[code] && values.every(Number.isFinite)
+    && (!barrelEvents.has(code) || (int(values[0]) && (code === 'entry' || int(values[1]))));
+}
 
 async function channel(raw, usages) {
   const id = await crypto.subtle.digest('SHA-256', raw);
@@ -18,15 +35,17 @@ async function channel(raw, usages) {
 // Explicit allowlist. No game IDs, notes, timestamps from the journal, or other games.
 export function snapshot(game, state) {
   const { target, barrelAttempts, boltsEnabled, boltEvery, boltPenalty } = game.rules;
-  const { scores, bolts, barrels, roundCount, winners, dealer } = state;
+  const { scores, bolts, barrels, barrelNumbers, roundCount, winners, dealer } = state;
   return {
     players: game.players, rules: { target, barrelAttempts, boltsEnabled, boltEvery, boltPenalty },
     scores, bolts, barrels, roundCount, winners, dealer,
+    ...(barrelNumbers && { barrelNumbers }),
     rows: state.rows.slice(-4).map(row => {
       const { type, contractor, bid, dealer } = row.round;
       return {
         round: type === 'adjust' ? { type } : { type, contractor, bid, dealer },
         deltas: row.deltas, scores: row.scores, resets: row.resets, boltEvents: row.boltEvents,
+        ...(row.events && { events: row.events.map(events => events.filter(isScoreEvent)) }),
       };
     }),
   };
@@ -64,8 +83,15 @@ export async function createHost() {
     const packet = { sequence: ++sequence, sent: Date.now(), board };
     let bytes = encoder.encode(JSON.stringify(packet));
     // Keep the latest rows that fit, even with long, multi-byte player names.
-    while (bytes.length > 1400 && packet.board?.rows.length > 1) {
+    while (bytes.length > PACKET_LIMIT && packet.board?.rows.length > 1) {
       packet.board = { ...packet.board, rows: packet.board.rows.slice(1) };
+      bytes = encoder.encode(JSON.stringify(packet));
+    }
+    // Keep every reason in the final row, even if an unusually large row
+    // leaves too little room for full names. Seat numbers disambiguate them.
+    if (bytes.length > PACKET_LIMIT) {
+      const players = board.players.map((name, i) => name.length <= 6 ? name : `${Array.from(name).slice(0, 5).join('')}… №${i + 1}`);
+      packet.board = { ...packet.board, players };
       bytes = encoder.encode(JSON.stringify(packet));
     }
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -113,20 +139,22 @@ export async function createViewer(fragment) {
 function isBoard(data) {
   const n = data?.players?.length;
   const list = (a, test) => Array.isArray(a) && a.length === n && a.every(test);
-  const int = x => Number.isSafeInteger(x) && x >= 0;
   const index = x => int(x) && x < n;
   const indices = a => Array.isArray(a) && a.every(index);
+  const events = a => Array.isArray(a) && a.length <= 5 && a.every(isScoreEvent);
   const rules = data?.rules;
   return [3, 4].includes(n) && list(data.players, x => typeof x === 'string' && x.length <= 24)
     && rules && int(rules.target) && rules.target > 0 && int(rules.boltEvery) && rules.boltEvery <= 20
     && typeof rules.boltsEnabled === 'boolean' && int(rules.boltPenalty) && int(rules.barrelAttempts)
     && list(data.scores, Number.isFinite) && list(data.bolts, int)
     && list(data.barrels, x => x === null || int(x.attempts))
+    && (data.barrelNumbers === undefined || list(data.barrelNumbers, int))
     && int(data.roundCount) && indices(data.winners) && index(data.dealer)
     && Array.isArray(data.rows) && data.rows.length <= 4 && data.rows.every(r =>
       (r.round.type === 'adjust' || (['play', 'rospis'].includes(r.round.type) &&
         index(r.round.contractor) && index(r.round.dealer) && int(r.round.bid)))
       && list(r.deltas, Number.isFinite) && list(r.scores, Number.isFinite) && indices(r.resets)
+      && (r.events === undefined || list(r.events, events))
       && list(r.boltEvents, e => e === null || (int(e.count) && (e.penalty === null || int(e.penalty)))));
 }
 

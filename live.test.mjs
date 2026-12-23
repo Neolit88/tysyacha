@@ -135,6 +135,70 @@ test('показ вчетвером с длинными именами поме�
   assert.match(ledger, /Сдаёт, пропускает/);
 });
 
+test('зритель получает номера бочек и причины штрафов без заметок и произвольных полей', async t => {
+  const { requests } = relay(t);
+  const game = createGame(['甲', '乙', '丙', '丁'].map(ch => ch.repeat(24)));
+  const note = 'приватный текст';
+  for (let i = 0; i < 4; i++) {
+    game.rounds.push({ id: String(i), type: 'play', dealer: i, contractor: (i + 1) % 4, bid: 150, points: [0, 0, 0, 0], note });
+  }
+  const state = deriveGame(game);
+  state.barrelNumbers = [3, 5, 1, 0];
+  const events = [
+    [['miss', 150, 0, 0], ['short', 120, 0], ['fall', 3, 2, 120]],
+    [['turn', 5, 3], ['zero', 5, 3]], [['fine', 1, 2]], [],
+  ];
+  state.rows.at(-1).events = events.map(list => [...list, ['note', note], ['adjust', note], ['win', 1, 2, 3]]);
+  const board = snapshot(game, state);
+  assert.ok(!JSON.stringify(board).includes(note));
+  const host = await createHost();
+  await host.send(board);
+  assert.ok(Buffer.byteLength(requests[0].body) <= 2000);
+  const read = await createViewer(host.fragment);
+  const { board: result } = await read();
+  assert.deepEqual(result.players, game.players);
+  assert.deepEqual(result.barrelNumbers, [3, 5, 1, 0]);
+  assert.deepEqual(result.rows.at(-1).events, events);
+  assert.deepEqual(result.rows.at(-1).boltEvents, state.rows.at(-1).boltEvents);
+});
+
+test('если даже одна запись не помещается, сохраняются все события и различимые имена', async t => {
+  const { requests } = relay(t);
+  const game = createGame(['а', 'б', 'в', 'г'].map(ch => '\u0001'.repeat(23) + ch));
+  game.rounds.push({ id: 'a', type: 'play', dealer: 0, contractor: 1, bid: 100, points: [0, 0, 0, 0] });
+  const board = boardOf(game);
+  board.rows[0].events = game.players.map(() => Array(5).fill(['fall', 5000, 20, 1000]));
+  const host = await createHost();
+  await host.send(board);
+  assert.ok(Buffer.byteLength(requests[0].body) <= 2000);
+  const read = await createViewer(host.fragment);
+  const { board: result } = await read();
+  assert.equal(new Set(result.players).size, 4);
+  assert.notDeepEqual(result.players, game.players);
+  assert.deepEqual(result.rows, board.rows);
+});
+
+test('зритель читает старые снимки и отклоняет некорректные коды событий и номера бочек', async t => {
+  relay(t);
+  const game = gameOfThree();
+  game.rounds.push({ id: 'a', type: 'adjust', adjustments: [0, -100, 0] });
+  const board = boardOf(game);
+  delete board.barrelNumbers;
+  delete board.rows[0].events;
+  const host = await createHost();
+  const read = await createViewer(host.fragment);
+  await host.send(board);
+  assert.deepEqual((await read()).board, board);
+  for (const bad of [[1, 2], [1, -1, 0], [1, '2', 0]]) {
+    await host.send({ ...board, barrelNumbers: bad });
+    await assert.rejects(read(), /прочитать счёт/);
+  }
+  for (const bad of [[['note', 1]], [['miss', 150]], [['adjust', '100']], [['fall', 1, -2, 120]], Array(6).fill(['entry', 1])]) {
+    await host.send({ ...board, rows: [{ ...board.rows[0], events: [[], bad, []] }] });
+    await assert.rejects(read(), /прочитать счёт/);
+  }
+});
+
 test('табло экранирует имена, показывает болты и сброс на 555 без кнопок редактирования', () => {
   const game = createGame(['<img src=x>', 'Саша', 'Дима'], { boltEvery: 1 });
   game.rounds.push(
@@ -178,4 +242,67 @@ test('при задержке отправки остаётся только с�
   stream.update({ score: 5 });
   assert.equal(sent.length, 3);
   assert.equal(statuses.length, statusCount);
+});
+
+test('очередь для троих и четверых видна в карточках ведущего и зрителей', () => {
+  for (const players of [['А', 'Б', 'В'], ['А', 'Б', 'В', 'Г']]) {
+    const game = createGame(players);
+    for (let dealer = 0; dealer < players.length; dealer++) {
+      const state = deriveGame(game);
+      const board = snapshot(game, state);
+      const html = renderPlayers(players, game.rules, state);
+      assert.equal(html, renderPlayers(players, board.rules, board));
+      const roles = [...html.matchAll(/class="seat-role" data-player="(\d)"[\s\S]*?<span>(.*?)<\/span>/g)];
+      assert.deepEqual(roles.map(m => [Number(m[1]), m[2]]), [
+        [dealer, 'Сдаёт'], [(dealer + 1) % players.length, 'На 100'], [(dealer + players.length - 1) % players.length, 'Снимает'],
+      ]);
+      game.rounds.push({ id: String(dealer), type: 'rospis', dealer, contractor: (dealer + 1) % players.length, bid: 100 });
+    }
+  }
+});
+
+test('болты появляются с первого нуля, а в журнале видны оба штрафа и сброс', () => {
+  const game = gameOfThree();
+  const cards = () => renderPlayers(game.players, game.rules, boardOf(game));
+  assert.doesNotMatch(cards(), /bolt-counter|Болты 0/);
+  for (let dealer = 0; dealer < 3; dealer++) {
+    game.rounds.push({ id: String(dealer), type: 'play', dealer, contractor: 0, bid: 150, points: [0, 120, 2] });
+    assert.equal((cards().match(/class="bolt-icon"/g) || []).length, (dealer + 1) % 3);
+    const latest = boardOf(game);
+    const html = renderLedger(latest, latest, 'watch');
+    assert.match(html, new RegExp('Болт ' + (dealer + 1) + '/3'));
+    assert.match(html, /Округление 2 → 0/);
+    if (dealer === 2) {
+      assert.match(html, /Недобор · 0 из 150 · −150/);
+      assert.match(html, /−100 за 3 болта/);
+      assert.match(html, /Сброс болтов/);
+      assert.match(html, /−250/);
+    }
+  }
+});
+
+test('зритель видит номер и предстоящий ход бочки, в журнале остаётся причина каждого падения', async t => {
+  relay(t);
+  const game = gameOfThree();
+  const host = await createHost();
+  const viewer = await createViewer(host.fragment);
+  game.rounds.push({ id: 'start', type: 'adjust', adjustments: [880, 0, 0] });
+  for (let n = 1; n <= 3; n++) {
+    const add = round => game.rounds.push({ id: String(game.rounds.length), dealer: deriveGame(game).dealer, ...round });
+    add({ type: 'play', contractor: 1, bid: 100, points: [10, 100, 10] });
+    await host.send(boardOf(game));
+    const { board } = await viewer();
+    const html = renderPlayers(board.players, board.rules, board);
+    assert.ok(html.includes('Бочка № ' + n));
+    assert.match(html, /Ход 2\/3/);
+    assert.doesNotMatch(html, />880</);
+    add({ type: 'rospis', contractor: 0, bid: 200 });
+    await host.send(boardOf(game));
+    const result = (await viewer()).board;
+    const ledger = renderLedger(result, result, 'watch');
+    assert.match(ledger, /Роспись/);
+    assert.ok(ledger.includes('Бочка № ' + n + ' · ход 2/3'));
+    assert.match(ledger, n === 3 ? /Третье падение → 0/ : /Падение · −120/);
+    if (n < 3) add({ type: 'play', contractor: 0, bid: 120, points: [120, 10, 10] });
+  }
 });

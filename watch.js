@@ -137,7 +137,7 @@ function showStatus(text, state) {
 function render(data) {
   const title = data.winners.length
     ? 'Победа · ' + data.winners.map(i => esc(data.players[i])).join(' и ')
-    : (data.players.length === 4 ? 'Сдаёт и отдыхает' : 'Сдаёт') + ' · ' + esc(data.players[data.dealer]);
+    : 'Сдача № ' + (data.roundCount + 1);
   board.innerHTML = `<section class="scoreboard" aria-label="Счёт игроков">
     <div class="scoreboard-top"><strong>${title}</strong><span>До ${fmt(data.rules.target)}</span></div>
     ${renderPlayers(data.players, data.rules, data)}
