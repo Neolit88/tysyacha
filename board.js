@@ -89,7 +89,11 @@ export function renderEvents(rules, row, index) {
   const line = (text, danger = false) => labels.push(`<span class="score-reason${danger ? ' loss' : ''}">${esc(text)}</span>`);
   const barrel = (number, turn) => `Бочка № ${fmt(number)} · ход ${fmt(turn)}/${fmt(rules.barrelAttempts)}`;
   const charge = n => n ? ' · ' + signed(-n) : '';
-  const endedByOrder = events.some(([code, needed, points]) => ['miss', 'rospis', 'fine'].includes(code) || (code === 'short' && points < needed));
+  const { round } = row;
+  const quick = round?.type === 'play' && round.contractor === index && typeof round.taken === 'boolean';
+  const endedByOrder = (quick && !round.taken) || events.some(([code, needed, points]) => ['miss', 'rospis', 'fine'].includes(code) || (code === 'short' && points < needed));
+  if (round?.type === 'play' && round.aces === index) line('Тузовый марьяж · +200 к взяткам');
+  if (quick) line(`${round.taken ? 'Взял' : 'Не взял'} заказ · ${fmt(round.bid)}`, !round.taken);
   const bolt = row.boltEvents[index];
   if (bolt) {
     labels.push(`<span class="ledger-bolt${bolt.penalty == null ? '' : ' penalty'}">Болт ${fmt(bolt.count)}/${fmt(rules.boltEvery)}</span>`);
@@ -103,7 +107,7 @@ export function renderEvents(rules, row, index) {
   for (const [kind, a, b, c] of events) {
     switch (kind) {
       case 'miss': line(`Недобор · ${fmt(b)} из ${fmt(a)}${charge(c)}`, true); break;
-      case 'short': line(b < a ? `Набрано ${fmt(b)} из ${fmt(a)}` : `Заказ ниже ${fmt(a)}`, true); break;
+      case 'short': line(!quick && b < a ? `Набрано ${fmt(b)} из ${fmt(a)}` : `Заказ ниже ${fmt(a)}`, true); break;
       case 'rospis': line('Роспись' + charge(a), true); break;
       case 'adjust': line('Поправка ' + signed(a), a < 0); break;
       case 'entry': line(`Бочка № ${fmt(a)} · вход`); break;

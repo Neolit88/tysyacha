@@ -41,9 +41,12 @@ export function snapshot(game, state) {
     scores, bolts, barrels, roundCount, winners, dealer,
     ...(barrelNumbers && { barrelNumbers }),
     rows: state.rows.slice(-4).map(row => {
-      const { type, contractor, bid, dealer } = row.round;
+      const { type, contractor, bid, dealer, taken, aces } = row.round;
+      const round = type === 'adjust' ? { type } : { type, contractor, bid, dealer };
+      if (type === 'play' && typeof taken === 'boolean') round.taken = taken;
+      if (type === 'play' && int(aces) && aces < game.players.length) round.aces = aces;
       return {
-        round: type === 'adjust' ? { type } : { type, contractor, bid, dealer },
+        round,
         deltas: row.deltas, scores: row.scores, resets: row.resets, boltEvents: row.boltEvents,
         ...(row.events && { events: row.events.map(events => events.filter(isScoreEvent)) }),
       };
@@ -243,6 +246,8 @@ function isBoard(data) {
     && Array.isArray(data.rows) && data.rows.length <= 4 && data.rows.every(r =>
       (r.round.type === 'adjust' || (['play', 'rospis'].includes(r.round.type) &&
         index(r.round.contractor) && index(r.round.dealer) && int(r.round.bid)))
+      && (r.round.taken === undefined || (r.round.type === 'play' && typeof r.round.taken === 'boolean'))
+      && (r.round.aces === undefined || (r.round.type === 'play' && index(r.round.aces) && (n !== 4 || r.round.aces !== r.round.dealer)))
       && list(r.deltas, Number.isFinite) && list(r.scores, Number.isFinite) && indices(r.resets)
       && (r.events === undefined || list(r.events, events))
       && list(r.boltEvents, e => e === null || (int(e.count) && (e.penalty === null || int(e.penalty)))));

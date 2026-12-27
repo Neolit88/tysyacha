@@ -3,6 +3,8 @@
  * All state is rebuilt from the journal; no function mutates its arguments.
  */
 export const SCORING_VERSION = 4;
+export const ACE_BONUS = 200;
+export const MAX_DEAL = 120 + 100 + 80 + 60 + 40 + ACE_BONUS;
 export const DEFAULT_RULES = Object.freeze({
   target: 1000,
   rounding: 5,
@@ -70,6 +72,19 @@ function gameShapeErrors(game) {
   return errors;
 }
 
+// A quick result has no measured score. Zero is reserved for an actual bolt.
+// Store the entered points separately so editing/replaying never adds the aces twice.
+export function dealPoints(round, index) {
+  const raw = round.points[index];
+  return raw === null ? null : raw + (round.aces === index ? ACE_BONUS : 0);
+}
+
+function minimumPoints(round, index) {
+  const points = dealPoints(round, index);
+  if (points !== null) return points;
+  return Math.max(round.taken ? round.bid : 0, round.aces === index ? ACE_BONUS : 0);
+}
+
 function roundShapeErrors(game, round, dealer, usedIds) {
   if (!isRecord(round)) return ['Некорректная запись сдачи.'];
   const errors = [];
@@ -83,6 +98,9 @@ function roundShapeErrors(game, round, dealer, usedIds) {
   if (!['play', 'rospis', 'adjust'].includes(round.type)) {
     errors.push('Неизвестный тип записи.');
     return errors;
+  }
+  if (round.type !== 'play' && (round.taken !== undefined || round.aces !== undefined)) {
+    errors.push('Результат заказа и тузовый марьяж можно отметить только в сыгранной сдаче.');
   }
   if (round.type === 'adjust') {
     if (!Array.isArray(round.adjustments) || round.adjustments.length !== count ||
@@ -100,22 +118,30 @@ function roundShapeErrors(game, round, dealer, usedIds) {
   }
   if (!isIndex(round.contractor, count)) errors.push('Выберите игрока, который сделал заказ.');
   else if (count === 4 && round.contractor === dealer) errors.push('При игре вчетвером сдающий пропускает сдачу и не может заказывать.');
-  if (!isInt(round.bid, 100, 400) || round.bid % 5 !== 0) {
-    errors.push('Заказ должен быть от 100 до 400 с шагом 5.');
+  if (!isInt(round.bid, 100, MAX_DEAL) || round.bid % 5 !== 0) {
+    errors.push(`Заказ должен быть от 100 до ${MAX_DEAL} с шагом 5.`);
   }
   if (round.type === 'play') {
+    const quick = typeof round.taken === 'boolean';
+    if (round.taken !== undefined && !quick) errors.push('Выберите «Взял» или «Не взял».');
+    if (round.aces !== undefined && (!isIndex(round.aces, count) || (count === 4 && round.aces === dealer))) {
+      errors.push('Тузовый марьяж может объявить только участник сдачи.');
+    }
+    if (round.taken === false && round.aces === round.contractor && round.bid <= ACE_BONUS) {
+      errors.push('Тузовый марьяж уже покрывает заказ. Выберите «Взял» или проверьте марьяж.');
+    }
     if (!Array.isArray(round.points) || round.points.length !== count ||
-      round.points.some(value => !isInt(value, 0, 400))) {
-      errors.push('Для каждого игрока укажите целые очки от 0 до 400.');
-    } else if (round.points.reduce((sum, value) => sum + value, 0) > 400) {
-      errors.push('Сумма очков за сдачу вместе с объявленными марьяжами не может превышать 400.');
+      round.points.some((value, i) => quick && i === round.contractor ? value !== null : !isInt(value, 0, MAX_DEAL))) {
+      errors.push(`Укажите очки от 0 до ${MAX_DEAL}. Для заказчика можно выбрать «Взял» или «Не взял».`);
+    } else if (round.points.reduce((sum, _, i) => sum + minimumPoints(round, i), 0) > MAX_DEAL) {
+      errors.push(`Сумма за сдачу с марьяжами не может превышать ${MAX_DEAL}. Проверьте, не учтены ли четыре туза дважды.`);
     }
     const flags = round.noTricks === undefined ? Array(count).fill(false) : round.noTricks;
     if (!Array.isArray(flags) || flags.length !== count || flags.some(value => typeof value !== 'boolean')) {
       errors.push('Некорректные отметки «Без взяток».');
     } else if (Array.isArray(round.points) && round.points.length === count) {
       flags.forEach((flag, index) => {
-        if (flag && round.points[index] !== 0) errors.push(`У ${game.players[index]} есть очки: отметка «Без взяток» невозможна.`);
+        if (flag && (round.points[index] !== 0 || round.aces === index)) errors.push(`У ${game.players[index]} есть очки: отметка «Без взяток» невозможна.`);
       });
     }
     if (count === 4) {
@@ -178,12 +204,14 @@ function playBarrel(game, round, state, index, events, modern, fulfilled) {
     events.push(['win', number, turn]);
     return;
   }
+  const points = own && round.type === 'play' ? dealPoints(round, index) : null;
+  const belowTarget = own && fulfilled && minimumPoints(round, index) < needed;
   if (own) {
     if (round.type === 'rospis') events.push(['rospis', 0]);
-    else if (!fulfilled) events.push(['miss', round.bid, round.points[index], 0]);
-    else events.push(['short', needed, round.points[index]]);
+    else if (fulfilled) events.push(['short', needed, minimumPoints(round, index)]);
+    else if (points !== null) events.push(['miss', round.bid, points, 0]);
   }
-  const failed = own && (!fulfilled || round.points[index] < needed);
+  const failed = own && (!fulfilled || belowTarget);
   if (turn < rules.barrelAttempts && !(modern && failed)) {
     events.push(['turn', number, turn]);
     return;
@@ -259,11 +287,12 @@ function applyRound(game, round, state) {
       }
     });
   } else {
-    const fulfilled = round.type === 'play' && round.points[round.contractor] >= round.bid;
+    const fulfilled = round.type === 'play' && (round.taken ?? (dealPoints(round, round.contractor) >= round.bid));
     players.forEach((_, index) => {
       if (isSittingOut(index)) return;
       const isContractor = index === round.contractor;
       const reasons = events[index];
+      const points = round.type === 'play' ? dealPoints(round, index) : null;
       if (state.barrels[index]) {
         playBarrel(game, round, state, index, reasons, modern, fulfilled);
       } else {
@@ -273,10 +302,10 @@ function applyRound(game, round, state) {
           if (isContractor) reasons.push(['rospis', round.bid]);
         } else if (isContractor) {
           delta = fulfilled ? round.bid : -round.bid;
-          if (!fulfilled) reasons.push(['miss', round.bid, round.points[index], round.bid]);
+          if (!fulfilled && points !== null) reasons.push(['miss', round.bid, points, round.bid]);
         } else {
-          delta = Math.round(round.points[index] / rules.rounding) * rules.rounding;
-          if (delta === 0 && round.points[index]) reasons.push(['roundZero', round.points[index]]);
+          delta = Math.round(points / rules.rounding) * rules.rounding;
+          if (delta === 0 && points) reasons.push(['roundZero', points]);
         }
         state.scores[index] += delta;
         enterBarrel(game, state, index, reasons);
@@ -284,7 +313,7 @@ function applyRound(game, round, state) {
 
       if (round.type === 'play' && rules.boltsEnabled) {
         // Check raw points. Rounding, the barrel and penalties can all produce zero deltas.
-        if (manualBolts ? round.noTricks?.[index] : round.points[index] === 0) {
+        if (manualBolts ? round.noTricks?.[index] : points === 0) {
           awardBolt(index);
         } else if (rules.boltMode === 'consecutive') {
           if (state.bolts[index]) reasons.push(['clear', state.bolts[index]]);

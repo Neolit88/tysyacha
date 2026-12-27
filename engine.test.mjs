@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_RULES, createGame, deriveGame, upgradeBoltRules, validateGame, validateRound } from './engine.js';
+import { DEFAULT_RULES, createGame, dealPoints, deriveGame, upgradeBoltRules, validateGame, validateRound } from './engine.js';
 
 let sequence = 0;
 const names = ['Артём', 'Миша', 'Саша'];
@@ -640,7 +640,7 @@ test('невалидный заказ, очки, отметки и наруше�
   const current = game();
   const base = { id: 'check', dealer: 0, ...play(0, 100, [100, 0, 20]) };
   for (const patch of [
-    { bid: 99 }, { bid: 101 }, { bid: 405 }, { contractor: 3 }, { dealer: 1 },
+    { bid: 99 }, { bid: 101 }, { bid: 605 }, { contractor: 3 }, { dealer: 1 },
     { bid: '100' }, { contractor: '0' }, { dealer: '0' },
     { points: [100, -1, 20] }, { points: [100, 0.5, 20] }, { points: [100, 0] },
     { points: ['100', 0, 20] },
@@ -649,13 +649,107 @@ test('невалидный заказ, очки, отметки и наруше�
   ]) assert.ok(validateRound(current, { ...base, ...patch }).length > 0, JSON.stringify(patch));
 });
 
-test('очки с марьяжами могут в сумме достигать 400, превышение отклоняется', () => {
+test('к четырём обычным марьяжам можно добавить тузовый, общий максимум 600', () => {
   const current = game();
   const base = { id: 'maximum', dealer: 0, ...play(0, 200, [200, 100, 100]) };
   assert.deepEqual(validateRound(current, base), []);
-  assert.ok(validateRound(current, { ...base, points: [201, 100, 100] }).some(error => error.includes('400')));
+  assert.deepEqual(validateRound(current, { ...base, aces: 0 }), []);
+  assert.deepEqual(validateRound(current, { ...base, bid: 600, points: [600, 0, 0] }), []);
+  assert.deepEqual(validateRound(current, { ...base, bid: 405, points: [410, 10, 0] }), []);
+  for (const patch of [{ points: [401, 100, 100] }, { aces: 0, points: [201, 100, 100] }, { points: [601, 0, 0] }]) {
+    assert.ok(validateRound(current, { ...base, ...patch }).some(error => error.includes('600')));
+  }
   // Не требуем ровно 120: введённые очки могут включать объявления.
   assert.deepEqual(validateRound(current, { ...base, bid: 100, points: [100, 60, 40] }), []);
+});
+
+test('быстрый выбор даёт плюс или минус заказа, без вымышленных очков и болта', () => {
+  const current = game();
+  add(current, play(1, 100, [0, 100, 20]));
+  for (const taken of [false, true]) {
+    const state = add(current, { ...play(0, 200, [null, 11, 24]), taken });
+    const row = state.rows.at(-1);
+    assert.deepEqual(row.deltas, [taken ? 200 : -200, 10, 25]);
+    assert.equal(row.round.points[0], null);
+    assert.equal(row.events[0].length, 0);
+    assert.equal(state.bolts[0], 1);
+    assert.equal(state.dealer, state.roundCount % 3);
+    assert.deepEqual(deriveGame(JSON.parse(JSON.stringify(current))), state);
+  }
+  const state = add(current, play(0, 200, [0, 70, 50]));
+  assert.equal(state.scores[0], -200);
+  assert.equal(state.bolts[0], 2);
+});
+
+test('быстрый выбор не допускает противоречивых результатов или пустых полей защиты', () => {
+  const current = game();
+  const base = { id: 'fast', dealer: 0, ...play(1, 200, [50, null, 70]), taken: false };
+  assert.deepEqual(validateRound(current, base), []);
+  for (const patch of [
+    { taken: undefined }, { taken: 'false' }, { taken: 0 }, { taken: null },
+    { points: [50, 0, 70] }, { points: [50, 175, 70] }, { points: [null, null, 120] },
+    { aces: 1 }, { aces: '1' }, { aces: 3 }, { aces: -1 }, { aces: null },
+    { taken: true, bid: 500 }, { taken: true, bid: 300, aces: 2 },
+    { type: 'rospis' }, { type: 'adjust', adjustments: [0, 0, 0] }, { type: 'rospis', taken: undefined, aces: 0 },
+  ]) assert.ok(validateRound(current, { ...base, ...patch }).length, JSON.stringify(patch));
+});
+
+test('четыре туза участвуют в проверке заказа один раз, включая пересчёт, отмену и импорт', () => {
+  const current = game();
+  const values = { ...play(0, 250, [70, 24, 26]), aces: 0 };
+  const result = add(current, values);
+  assert.equal(dealPoints(values, 0), 270);
+  assert.deepEqual(result.scores, [250, 25, 25]);
+  assert.equal(result.rows[0].round.points[0], 70);
+  assert.deepEqual(deriveGame(JSON.parse(JSON.stringify(current))), result);
+  current.rounds[0].bid = 300;
+  assert.deepEqual(deriveGame(current).rows[0].events[0], [['miss', 300, 270, 300]]);
+  current.rounds[0].aces = 1;
+  assert.deepEqual(deriveGame(current).scores, [-300, 225, 25]);
+  current.rounds.pop();
+  assert.deepEqual(deriveGame(current).scores, [0, 0, 0]);
+});
+
+test('тузовый марьяж у защитника, быстрый заказ и настоящий ноль различаются', () => {
+  const current = game();
+  const state = add(current, { ...play(1, 200, [0, null, 0]), taken: true, aces: 0 });
+  assert.deepEqual(state.scores, [200, 200, 0]);
+  assert.deepEqual(state.bolts, [0, 0, 1]);
+  const made = add(current, { ...play(1, 250, [30, null, 25]), taken: true, aces: 1 });
+  assert.deepEqual(made.rows.at(-1).deltas, [30, 250, 25]);
+  const missed = add(current, { ...play(1, 300, [10, null, 20]), taken: false, aces: 1 });
+  assert.equal(missed.rows.at(-1).deltas[1], -300);
+  assert.equal(missed.bolts[1], 0);
+  assert.deepEqual(add(game(), rospis(1, 450)).scores, [225, -450, 225]);
+});
+
+test('быстрый результат сохраняет правила бочки, болтов и самосвала', () => {
+  const current = atBarrel();
+  for (const n of [1, 2, 3]) {
+    const state = add(current, { ...play(0, 200, [null, 10, 10]), taken: false });
+    assert.equal(state.scores[0], n === 3 ? 0 : 760);
+    assert.equal(state.bolts[0], 0);
+    assert.equal(state.barrelFalls[0], n);
+    assert.equal(state.barrels[0], null);
+    if (n < 3) add(current, adjust([120, 0, 0]));
+  }
+  assert.equal(add(atBarrel(), { ...play(0, 120, [null, 10, 10]), taken: true }).winner, 0);
+  assert.equal(add(atBarrel(), { ...play(0, 250, [60, 30, 30]), aces: 0 }).winner, 0);
+  const reset = game();
+  add(reset, adjust([355, 355, 755]));
+  const state = add(reset, { ...play(0, 200, [null, 0, 0]), taken: true, aces: 1 });
+  assert.deepEqual(state.rows.at(-1).resets, [0, 1]);
+  assert.deepEqual(state.scores, [0, 0, 755]);
+  assert.deepEqual(state.bolts, [0, 0, 1]);
+});
+
+test('вчетвером четыре туза доступны только играющим, сдающий пропускает', () => {
+  const current = createGame([...names, 'Лена']);
+  const base = { id: 'quick4', dealer: 0, ...play(1, 250, [0, null, 20, 15]), taken: false };
+  assert.ok(validateRound(current, { ...base, aces: 0 }).length);
+  const state = add(current, { ...base, aces: 2 });
+  assert.deepEqual(state.scores, [0, -250, 220, 15]);
+  assert.deepEqual(state.bolts, [0, 0, 0, 0]);
 });
 
 test('сдающему вчетвером запрещено заказывать, получать очки или болт', () => {

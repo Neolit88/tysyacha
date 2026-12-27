@@ -208,3 +208,47 @@
   .points-row.with-bolt {grid-template-columns:minmax(0,1fr) 124px; gap:5px; padding-inline:6px}
   .pick-bolt {min-width:62px; padding-inline:4px}
 }
+
+/* The order result and an actual zero are separate, one-tap choices. */
+#round-form .form-row {grid-template-columns:minmax(0, 3fr) minmax(88px, 2fr)}
+#round-form .field {min-width:0}
+#round-form select {text-overflow:ellipsis}
+.points-row.contractor {grid-template-columns:minmax(0,1fr) 120px; row-gap:7px; padding-top:7px}
+.contractor .points-name {overflow-wrap:anywhere}
+.contractor .points-entry {justify-content:flex-end}
+.exact-contract {
+  min-height:44px; padding:4px 2px; color:var(--accent); background:transparent;
+  border:0; font-size:.84rem; font-weight:600; text-decoration:underline; text-underline-offset:3px;
+}
+.bid-actions {grid-column:1/-1; display:flex; gap:7px}
+.bid-choice {
+  flex:1; display:flex; align-items:center; justify-content:center; gap:8px;
+  padding:6px; min-height:48px; min-width:0; background:#fff; color:var(--tone);
+  border:1px solid var(--tone); border-radius:8px; line-height:1.26;
+  font-size:.925rem; font-weight:650; transition:background .15s, color .15s;
+}
+.bid-yes {--tone:#12604a}
+.bid-no {--tone:#a43830}
+.bid-choice span {font-weight:550; font-variant-numeric:tabular-nums}
+.bid-choice span:empty {display:none}
+.bid-choice[aria-pressed=true] {color:white; background:var(--tone); box-shadow:inset 0 0 0 2px var(--tone)}
+.bid-choice[aria-pressed=true]::before {content:"✓"; font-size:1em}
+.bid-actions .pick-bolt {flex:0 0 auto; align-self:stretch}
+.bid-actions .pick-bolt[aria-pressed=true]::after {display:none}
+.bid-tip {grid-column:1/-1; font-size:.82rem; line-height:1.4; color:#822f26}
+.field.ace-field {
+  display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center;
+  column-gap:16px; row-gap:7px; margin:-4px 0 18px;
+}
+.ace-field label {display:flex; align-items:center; gap:7px}
+.ace-field label strong {font-variant-numeric:tabular-nums; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:6px}
+.ace-field .field-hint {grid-column:1/-1; overflow-wrap:anywhere; color:#50675c}
+@media (max-width:540px) {
+  .points-row.contractor {grid-template-columns:minmax(0,1fr) 104px}
+  .exact-contract {font-size:.8rem}
+  .bid-actions {gap:5px}
+  .bid-choice {flex-direction:column; gap:1px; min-height:52px; font-size:.855rem; padding:5px 2px}
+  .bid-choice span {font-size:.795rem}
+  .bid-choice[aria-pressed=true]::before {display:none}
+  .field.ace-field {column-gap:9px}
+}

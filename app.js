@@ -1,4 +1,4 @@
-import { DEFAULT_RULES, SCORING_VERSION, createGame, deriveGame, validateGame, validateRound, upgradeBoltRules } from './engine.js';
+import { DEFAULT_RULES, SCORING_VERSION, ACE_BONUS, MAX_DEAL, createGame, deriveGame, dealPoints, validateGame, validateRound, upgradeBoltRules } from './engine.js';
 import { renderLedger, renderPlayers, renderEvents, boltIcon, SUITS, esc, fmt, signed } from './board.js';
 import { broadcast, createHost, restoreHost, snapshot } from './live.js';
 import { qrSvg } from './qr.js';
@@ -363,6 +363,7 @@ function openRound(id = null, type = 'play') {
     adjustments: game.players.map(() => 0), note: '',
   };
   roundDraft.points ??= game.players.map((_, i) => game.players.length === 4 && i === roundDraft.dealer ? 0 : '');
+  roundDraft.onBarrel = result.barrels.map(Boolean);
   if (roundDraft.type === 'adjust') {
     // Before manual bolts, every unchanged seat was saved as zero.
     roundDraft.adjustments = roundDraft.adjustments.map((n, i) => n === 0 && !roundDraft.adjustBolts?.[i] ? '' : n);
@@ -372,11 +373,17 @@ function openRound(id = null, type = 'play') {
 function readRoundForm() {
   const form = $('#round-form'); if (!form || !roundDraft) return;
   const data = new FormData(form);
-  if (data.has('contractor')) roundDraft.contractor = numeric(data.get('contractor'));
+  if (data.has('contractor') && roundDraft.contractor !== numeric(data.get('contractor'))) {
+    roundDraft.contractor = numeric(data.get('contractor'));
+    delete roundDraft.taken;
+    delete roundDraft.exact;
+  }
   if (data.has('bid')) roundDraft.bid = numeric(data.get('bid'));
   roundDraft.note = String(data.get('note') ?? '').trim();
   if (roundDraft.type === 'play') {
     roundDraft.points = store.activeGame.players.map((_, index) => numeric(data.get(`points-${index}`)));
+    if (Number.isFinite(roundDraft.points[roundDraft.contractor])) delete roundDraft.taken;
+    roundDraft.aces = data.get('aces') ? numeric(data.get('aces')) : undefined;
   } else if (roundDraft.type === 'adjust') {
     roundDraft.adjustments = store.activeGame.players.map((_, i) => {
       const field = 'adjust-' + i;
@@ -393,9 +400,57 @@ function cleanRound(draft) {
     if (store.activeGame.rules.boltsEnabled && draft.adjustments.includes(0)) {
       round.adjustBolts = draft.adjustments.map(n => n === 0);
     }
-  } else { round.dealer = draft.dealer; round.contractor = draft.contractor; round.bid = draft.bid; if (draft.type === 'play') round.points = draft.points; }
+  } else {
+    round.dealer = draft.dealer;
+    round.contractor = draft.contractor;
+    round.bid = draft.bid;
+    if (draft.type === 'play') {
+      round.points = draft.points.slice();
+      if (typeof draft.taken === 'boolean') {
+        round.taken = draft.taken;
+        round.points[draft.contractor] = null;
+      }
+      if (draft.aces !== undefined) round.aces = draft.aces;
+    }
+  }
   return round;
 }
+function playerFields(game) {
+  const { type, contractor, dealer, points, adjustments } = roundDraft;
+  const adjust = type === 'adjust';
+  const order = game.players.map((_, i) => i);
+  if (!adjust) order.unshift(...order.splice(contractor, 1));
+  return order.map(i => {
+    const name = esc(game.players[i]);
+    const sitting = !adjust && game.players.length === 4 && dealer === i;
+    const own = !adjust && contractor === i;
+    const role = adjust ? 'Изменение очков' : sitting ? 'Сдаёт, пропускает' : own ? 'Заказчик' : 'Защитник';
+    const id = (adjust ? 'adjust-' : 'points-') + i;
+    const value = adjust ? adjustments[i] : points[i];
+    const input = `<input id="${id}" name="${id}" type="number" inputmode="${adjust ? 'text' : 'numeric'}"
+      min="${adjust ? -1000 : 0}" max="${adjust ? 1000 : MAX_DEAL}" step="1" placeholder="${own ? 'Очки' : '—'}"
+      value="${Number.isFinite(value) ? value : ''}" ${sitting ? 'readonly aria-readonly="true"' : ''} ${adjust || own ? '' : 'required'} />`;
+    const bolt = !sitting && game.rules.boltsEnabled ? `<button type="button" class="pick-bolt" id="auto-bolt-${i}"
+      data-action="toggle-bolt" data-index="${i}" aria-label="Болт · ${name}" aria-pressed="false">${boltIcon}Болт</button>` : '';
+    const actions = own ? `<div class="bid-actions" role="group" aria-label="Результат заказа · ${name}">
+      <button type="button" class="bid-choice bid-yes" data-action="bid-result" data-taken="yes" aria-pressed="false">Взял<span aria-hidden="true"></span></button>
+      <button type="button" class="bid-choice bid-no" data-action="bid-result" data-taken="no" aria-pressed="false">Не взял<span aria-hidden="true"></span></button>
+      ${bolt}</div><p class="bid-tip" id="bid-tip" hidden></p>` : '';
+    return `<div class="points-row${sitting ? ' sitting' : own ? ' contractor' : bolt ? ' with-bolt' : ''}" data-player="${i}">
+      <label class="points-name" for="${id}">${name}<span class="points-role">${role}</span></label>
+      <div class="points-entry">${input}${own ? '<button type="button" class="exact-contract" data-action="exact-contract">Ввести очки</button>' : bolt}</div>
+      ${actions}</div>`;
+  }).join('');
+}
+
+function aceField(game) {
+  const choices = game.players.map((name, i) => game.players.length === 4 && roundDraft.dealer === i ? '' :
+    `<option value="${i}" ${roundDraft.aces === i ? 'selected' : ''}>${esc(name)}</option>`).join('');
+  return `<div class="field ace-field"><label for="aces">4 туза <strong>+${ACE_BONUS}</strong></label>
+    <select name="aces" id="aces" aria-describedby="ace-hint"><option value="">Не было</option>${choices}</select>
+    <p class="field-hint" id="ace-hint" role="status"></p></div>`;
+}
+
 function renderRoundForm() {
   const game = store.activeGame;
   const isAdjust = roundDraft.type === 'adjust';
@@ -403,26 +458,40 @@ function renderRoundForm() {
   const legacyEdit = editing && roundDraft.scoringVersion !== SCORING_VERSION;
   const roundNumber = game.rounds.slice(0, editing ? editRoundIndex + 1 : game.rounds.length).filter(round => round.type !== 'adjust').length + (editing ? 0 : 1);
   const val = value => Number.isFinite(value) ? String(value) : '';
-  showModal(`<form id="round-form" novalidate>${modalHeader(isAdjust ? 'Корректировка счёта' : `${editing ? 'Исправить сдачу' : 'Сдача'} № ${roundNumber}`, isAdjust ? 'Поправка не меняет сдающего и не расходует ход на бочке.' : 'Введите фактический результат, мы применим правила.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${editing ? `<div class="note-edit">При сохранении пересчитаются все последующие сдачи, болты и бочка.${legacyEdit ? ' Для этой записи применятся новые правила бочки и болтов.' : ''}</div>` : ''}
-    ${!isAdjust ? `<div class="segmented" aria-label="Тип сдачи"><button type="button" class="${roundDraft.type === 'play' ? 'active' : ''}" data-action="round-type" data-type="play" ${editing && game.rounds[editRoundIndex].type === 'adjust' ? 'disabled' : ''}>Сыграли</button><button type="button" class="${roundDraft.type === 'rospis' ? 'active' : ''}" data-action="round-type" data-type="rospis">Роспись</button></div><div class="form-row"><div class="field"><label for="contractor">Кто заказывал</label><select id="contractor" name="contractor">${game.players.map((name, index) => game.players.length === 4 && index === roundDraft.dealer ? '' : `<option value="${index}" ${roundDraft.contractor === index ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></div><div class="field"><label for="bid">Заказ</label><input id="bid" name="bid" type="number" inputmode="numeric" min="100" max="400" step="5" value="${val(roundDraft.bid)}" required /></div></div>` : `<div class="field-tip">Для поправки введите, например, −50 или 100. Пустое поле оставит счёт без изменений. ${game.rules.boltsEnabled ? 'Чтобы поставить болт, нажмите «Болт» или введите 0.' : 'Болты выключены.'} Для смены сдающего используйте «Записать сдачу».</div>`}
-    ${roundDraft.type === 'rospis' ? `<div class="field-tip">Заказчик теряет сумму заказа. Два защитника получают по половине заказа.${game.players.length === 4 ? ' Сдающий пропускает сдачу.' : ''} При росписи заказчика на бочке применяется штраф за падение вместо суммы заказа. Болты не меняются.</div>` : `<p class="form-section-label">${isAdjust ? 'На сколько изменить счёт' : 'Набранные очки'}</p><div class="points-list">${game.players.map((name, index) => {
-      const sitting = !isAdjust && game.players.length === 4 && roundDraft.dealer === index;
-      return `<div class="points-row${sitting ? ' sitting' : game.rules.boltsEnabled ? ' with-bolt' : ''}" data-player="${index}"><label class="points-name" for="${isAdjust ? 'adjust' : 'points'}-${index}">${esc(name)}<span class="points-role" data-role-index="${index}">${isAdjust ? 'Изменение очков' : sitting ? 'Сдаёт, пропускает' : roundDraft.contractor === index ? 'Заказчик' : 'Защитник'}</span></label><div class="points-entry"><input id="${isAdjust ? 'adjust' : 'points'}-${index}" name="${isAdjust ? 'adjust' : 'points'}-${index}" type="number" inputmode="${isAdjust ? 'text' : 'numeric'}" min="${isAdjust ? -1000 : 0}" max="${isAdjust ? 1000 : 400}" step="1" placeholder="—" value="${val(isAdjust ? roundDraft.adjustments[index] : roundDraft.points[index])}" ${sitting ? 'readonly aria-readonly="true"' : ''} ${isAdjust ? '' : 'required'} />${!sitting && game.rules.boltsEnabled ? `<button type="button" class="pick-bolt" id="auto-bolt-${index}" data-action="toggle-bolt" data-index="${index}" aria-label="Болт · ${esc(name)}" aria-pressed="false">${boltIcon}Болт</button>` : ''}</div></div>`;
-    }).join('')}</div>${!isAdjust ? `<p class="field-hint" style="margin-bottom:18px">Включите в очки объявленные марьяжи. ${game.rules.boltsEnabled ? 'Нажмите «Болт» вместо ввода 0. Повторное нажатие вернёт поле очков.' : 'Болты выключены.'}</p>` : ''}`}
+  showModal(`<form id="round-form" novalidate>${modalHeader(isAdjust ? 'Корректировка счёта' : `${editing ? 'Исправить сдачу' : 'Сдача'} № ${roundNumber}`, isAdjust ? 'Поправка не меняет сдающего и не расходует ход на бочке.' : 'Выберите заказчика и укажите сумму заказа.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div>${editing ? `<div class="note-edit">При сохранении пересчитаются все последующие сдачи, болты и бочка.${legacyEdit ? ' Для этой записи применятся новые правила бочки и болтов.' : ''}</div>` : ''}
+    ${!isAdjust ? `<div class="segmented" aria-label="Тип сдачи"><button type="button" class="${roundDraft.type === 'play' ? 'active' : ''}" data-action="round-type" data-type="play" ${editing && game.rounds[editRoundIndex].type === 'adjust' ? 'disabled' : ''}>Сыграли</button><button type="button" class="${roundDraft.type === 'rospis' ? 'active' : ''}" data-action="round-type" data-type="rospis">Роспись</button></div><div class="form-row"><div class="field"><label for="contractor">Кто заказывал</label><select id="contractor" name="contractor">${game.players.map((name, index) => game.players.length === 4 && index === roundDraft.dealer ? '' : `<option value="${index}" ${roundDraft.contractor === index ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></div><div class="field"><label for="bid">Заказ</label><input id="bid" name="bid" type="number" inputmode="numeric" min="100" max="${MAX_DEAL}" step="5" value="${val(roundDraft.bid)}" required /></div></div>` : `<div class="field-tip">Для поправки введите, например, −50 или 100. Пустое поле оставит счёт без изменений. ${game.rules.boltsEnabled ? 'Чтобы поставить болт, нажмите «Болт» или введите 0.' : 'Болты выключены.'} Для смены сдающего используйте «Записать сдачу».</div>`}
+    ${roundDraft.type === 'rospis' ? `<div class="field-tip">Заказчик теряет сумму заказа. Два защитника получают по половине заказа.${game.players.length === 4 ? ' Сдающий пропускает сдачу.' : ''} При росписи заказчика на бочке применяется штраф за падение вместо суммы заказа. Болты не меняются.</div>` : `${isAdjust ? '<p class="form-section-label">На сколько изменить счёт</p>' : ''}
+      <div class="points-list" id="player-fields">${playerFields(game)}</div>${isAdjust ? '' : aceField(game)}`}
     <div id="round-preview" class="preview-panel" aria-live="polite" hidden></div><div class="field" style="margin-bottom:0"><label for="round-note">Заметка <span style="color:var(--muted);font-weight:400">· необязательно</span></label><input id="round-note" name="note" maxlength="200" autocomplete="off" placeholder="Чтобы вспомнить эту сдачу" value="${esc(roundDraft.note)}" /></div></div><div class="modal-actions"><button type="button" class="button button-quiet" data-action="close-modal">Отмена</button><button type="submit" class="button button-primary">${editing ? 'Сохранить изменения' : 'Записать результат'}</button></div></form>`);
   updateRoundPreview();
 }
+function chooseContract(taken) {
+  if (roundDraft?.type !== 'play') return;
+  readRoundForm();
+  const index = roundDraft.contractor;
+  const input = document.getElementById('points-' + index);
+  input.value = '';
+  delete input.dataset.previous;
+  roundDraft.points[index] = NaN;
+  roundDraft.taken = roundDraft.taken === taken ? undefined : taken;
+  roundDraft.exact = taken === undefined;
+  dialogDirty = true;
+  updateRoundPreview();
+  if (!input.hidden) input.focus();
+}
+
 function toggleBolt(index) {
   if (!['play', 'adjust'].includes(roundDraft?.type) || !store.activeGame.rules.boltsEnabled) return;
   const input = document.getElementById((roundDraft.type === 'play' ? 'points-' : 'adjust-') + index);
-  if (!input || input.readOnly) return;
-  if (input.hidden) {
+  if (!input || input.readOnly || (roundDraft.type === 'play' && roundDraft.aces === index)) return;
+  if (input.value !== '' && input.valueAsNumber === 0) {
     input.value = input.dataset.previous || '';
     delete input.dataset.previous;
   } else {
     input.dataset.previous = input.value;
     input.value = '0';
   }
+  if (roundDraft.type === 'play' && index === roundDraft.contractor) roundDraft.exact = !!input.value && input.value !== '0';
   dialogDirty = true;
   readRoundForm();
   updateRoundPreview();
@@ -437,22 +506,63 @@ function previewResults(game, row) {
       <span class="preview-total">${change}всего ${fmt(row.scores[i])}${renderEvents(game.rules, row, i)}</span></div>`;
   }).join('');
 }
+function needsBarrelScore(game, round) {
+  // A low winning bid alone doesn't tell us whether the player reached 120.
+  return round.type === 'play' && round.taken === true && roundDraft.onBarrel[round.contractor]
+    && Math.max(round.bid, round.aces === round.contractor ? ACE_BONUS : 0) < game.rules.target - game.rules.barrelAt;
+}
+
+function updatePlayFields(game, round) {
+  const { contractor, bid, taken, aces } = round;
+  const barrel = roundDraft.onBarrel[contractor];
+  const input = document.getElementById('points-' + contractor);
+  const bolt = game.rules.boltsEnabled && dealPoints(round, contractor) === 0;
+  const clarify = needsBarrelScore(game, round);
+  const exact = clarify || roundDraft.exact || Number.isFinite(round.points[contractor]);
+  input.hidden = bolt || !exact;
+  $('.exact-contract').hidden = !input.hidden;
+  document.querySelectorAll('.bid-choice').forEach(button => {
+    const yes = button.dataset.taken === 'yes';
+    button.setAttribute('aria-pressed', String(taken === yes));
+    button.querySelector('span').textContent = !barrel && Number.isInteger(bid) && bid >= 100 && bid <= MAX_DEAL && bid % 5 === 0
+      ? signed(yes ? bid : -bid) : '';
+  });
+  const tip = $('#bid-tip');
+  tip.textContent = clarify ? `Заказ ниже ${game.rules.target - game.rules.barrelAt}. Введите очки, чтобы проверить падение с бочки.`
+    : taken === false && contractor === aces && bid <= ACE_BONUS ? 'Четыре туза уже покрывают заказ. Проверьте результат.' : '';
+  tip.hidden = !tip.textContent;
+  const hint = $('#ace-hint');
+  if (aces === undefined) {
+    hint.textContent = 'Введите очки за взятки и обычные марьяжи. Если объявили тузовый, выберите игрока выше.';
+  } else {
+    const base = round.points[aces];
+    const detail = base === null ? 'Тузовый марьяж входит в набранные очки. К сумме заказа ещё 200 не прибавляем.'
+      : Number.isFinite(base) ? `${fmt(base)} + ${ACE_BONUS} = ${fmt(dealPoints(round, aces))}`
+      : `Введите очки без бонуса за четыре туза. Добавим ${ACE_BONUS} автоматически.`;
+    hint.textContent = `${game.players[aces]} · ${detail}`;
+  }
+}
+
 function updateRoundPreview() {
   if (!roundDraft) return;
+  $('#form-errors').textContent = '';
   const game = store.activeGame;
   const base = { ...game, rounds: editRoundIndex < 0 ? game.rounds : game.rounds.slice(0, editRoundIndex) };
   const round = cleanRound(roundDraft);
+  if (round.type === 'play') updatePlayFields(game, round);
   const values = round.type === 'adjust' ? roundDraft.adjustments : round.points;
   values?.forEach((value, i) => {
     const marker = document.getElementById('auto-bolt-' + i);
     if (!marker) return;
-    marker.setAttribute('aria-pressed', String(value === 0));
+    marker.disabled = round.type === 'play' && round.aces === i;
+    const isBolt = value === 0 && !marker.disabled;
+    marker.setAttribute('aria-pressed', String(isBolt));
     const input = document.getElementById((round.type === 'play' ? 'points-' : 'adjust-') + i);
-    input.hidden = value === 0;
-    if (input.hidden && input === document.activeElement) marker.focus();
+    if (round.type !== 'play' || i !== round.contractor) input.hidden = isBolt;
+    if (isBolt && input === document.activeElement) marker.focus();
   });
   const box = $('#round-preview'); if (!box) return;
-  if ((round.type === 'adjust' && roundDraft.adjustments.every(n => n === '')) || validateRound(base, round).length) { box.hidden = true; return; }
+  if ((round.type === 'adjust' && roundDraft.adjustments.every(n => n === '')) || needsBarrelScore(game, round) || validateRound(base, round).length) { box.hidden = true; return; }
   const result = deriveGame({ ...base, rounds: [...base.rounds, round] });
   const row = result.rows.at(-1);
   box.hidden = false;
@@ -461,6 +571,22 @@ function updateRoundPreview() {
 function saveRound() {
   readRoundForm();
   const round = cleanRound(roundDraft), next = copy(store);
+  if (needsBarrelScore(next.activeGame, round)) {
+    showErrors([$('#bid-tip').textContent]);
+    return;
+  }
+  if (round.type === 'play' && round.taken === undefined && !Number.isFinite(round.points[round.contractor])) {
+    showErrors(['Выберите «Взял» или «Не взял» либо введите очки заказчика.']);
+    return;
+  }
+  if (round.type === 'play') {
+    const missing = round.points.findIndex((value, i) => i !== round.contractor && !Number.isFinite(value));
+    if (missing >= 0) {
+      const canBolt = next.activeGame.rules.boltsEnabled && round.aces !== missing;
+      showErrors([`${next.activeGame.players[missing]} — введите очки${canBolt ? ' или нажмите «Болт»' : ''}.`]);
+      return;
+    }
+  }
   if (round.type === 'adjust' && editRoundIndex < 0 && roundDraft.adjustments.every(n => n === '')) {
     showErrors(['Укажите изменение хотя бы для одного игрока.']);
     return;
@@ -477,7 +603,7 @@ function openRules(rules = currentGame().rules, readOnly = false) {
   const game = currentGame();
   showModal(`<form id="rules-form" novalidate>${modalHeader('Домашние правила', 'Правила действуют для всех игроков.')}<div class="modal-body"><div id="form-errors" class="error-box" role="alert"></div><p class="static-tip">Номер бочки и ходы считаются отдельно для каждого игрока.${game.rounds.length && !readOnly ? ' При изменении настроек партия пересчитается. Для старых сдач сохранится прежний порядок ходов на бочке.' : ''}</p><fieldset ${readOnly ? 'disabled' : ''} style="border:0;padding:0;margin:20px 0 0;min-width:0"><div class="form-row">${ruleField('До скольких играем', 'target', rules.target, 100, 10000)}<div class="field"><label for="rule-rounding">Очки защитников</label><select id="rule-rounding" name="rounding">${[[5, 'Округлять до 5'], [10, 'Округлять до 10'], [1, 'Без округления']].map(([value, name]) => `<option value="${value}" ${rules.rounding === value ? 'selected' : ''}>${name}</option>`).join('')}</select></div></div><div class="rules-group"><label class="switch-row">Бочка<input type="checkbox" name="barrelEnabled" ${rules.barrelEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Порог бочки', 'barrelAt', rules.barrelAt, 1, 9999)}${ruleField('Попыток', 'barrelAttempts', rules.barrelAttempts, 1, 20)}</div><div class="form-row">${ruleField('Штраф за срыв', 'barrelPenalty', rules.barrelPenalty, 0, 1000)}<div class="field"><label for="rule-barrelAttemptMode">Когда идёт попытка</label><select id="rule-barrelAttemptMode" name="barrelAttemptMode"><option value="contract" ${rules.barrelAttemptMode === 'contract' ? 'selected' : ''}>При своём заказе</option><option value="everyRound" ${rules.barrelAttemptMode === 'everyRound' ? 'selected' : ''}>В каждой своей сдаче</option></select></div></div><p class="field-hint">На бочке нужно выполнить заказ и дойти до цели. Недобор или роспись заказчика сразу снимают с бочки. Когда все ходы потрачены, игрок тоже падает. За первые два падения списывается штраф, третье обнуляет счёт. Пропуск сдающего ход не расходует.</p></div><div class="rules-group"><label class="switch-row">Болты<input type="checkbox" name="boltsEnabled" ${rules.boltsEnabled ? 'checked' : ''} /></label><div class="form-row">${ruleField('Болтов до штрафа', 'boltEvery', rules.boltEvery, 1, 20)}${ruleField('Сколько списать', 'boltPenalty', rules.boltPenalty, 0, 1000)}</div><div class="field"><label for="rule-boltMode">Как считать болты</label><select id="rule-boltMode" name="boltMode"><option value="cumulative" ${rules.boltMode === 'cumulative' ? 'selected' : ''}>Накапливать за партию</option><option value="consecutive" ${rules.boltMode === 'consecutive' ? 'selected' : ''}>Только подряд</option></select></div><p class="field-hint">Нажатие «Болт» и ввод 0 равнозначны, в том числе для заказчика. Округление до нуля болта не даёт. При корректировке для болта тоже нужен выбор кнопкой или введённый ноль. Пустые поля, пропуск и роспись болта не дают. После штрафа счётчик обнуляется. Штраф может снять игрока с бочки.</p></div><div class="rules-group"><h3>Роспись</h3><p class="field-hint">У заказчика вычитается весь заказ. Каждый из двух защитников получает половину без округления. При заказе 200 заказчик теряет 200, а защитники получают по 100. Вчетвером сдающий пропускает сдачу. При росписи заказчика на бочке применяется штраф за падение вместо суммы заказа.</p></div>
     <div class="rules-group"><h3>Самосвал · 555 → 0</h3><p class="field-hint">Если после сдачи, штрафов или корректировки у игрока ровно 555 очков, его счёт обнуляется. Если он перескочил через 555, очки сохраняются.</p></div>
-    ${game.rules.rospisReward !== undefined && game.rounds.some(round => round.scoringVersion === undefined) ? `<p class="static-tip">Сдачи до обновления сохранены по прежним правилам. В них защитникам при росписи начислялось по ${fmt(game.rules.rospisReward)}, а сброс на 555 не действовал.</p>` : ''}</fieldset><details><summary>Как считаются очки</summary><div class="rules-explanation"><ul><li>Выполненный заказ: заказчик получает ровно сумму заказа. Недобор: теряет эту сумму.</li><li>Защитникам начисляются набранные очки вместе с марьяжами, округлённые по выбранному правилу. Ровно половина шага округляется вверх.</li><li>Бочка не позволяет перескочить сразу к победе: сначала счёт фиксируется на пороге.</li><li>На бочке очки защитника заморожены. Если заказчик набрал меньше, чем нужно до цели, он падает с бочки. Например, с 880 нужно набрать минимум 120 и выполнить заказ на недостающую сумму или выше.</li><li>Роспись не меняет счётчики болтов. Вчетвером сдающий не получает очки, болты и попытки.</li><li>Ручная корректировка тоже учитывает бочку. Исправление старой сдачи пересчитывает всю историю.</li><li>Золотой кон и особые бонусы сдающему можно записать корректировкой.</li></ul></div></details></div><div class="modal-actions">${readOnly ? '<button type="button" class="button button-primary" data-action="close-modal">Понятно</button>' : '<button type="button" class="button button-quiet" data-action="reset-rules">Начальные</button><button type="submit" class="button button-primary">Применить правила</button>'}</div></form>`);
+    ${game.rules.rospisReward !== undefined && game.rounds.some(round => round.scoringVersion === undefined) ? `<p class="static-tip">Сдачи до обновления сохранены по прежним правилам. В них защитникам при росписи начислялось по ${fmt(game.rules.rospisReward)}, а сброс на 555 не действовал.</p>` : ''}</fieldset><details><summary>Как считаются очки</summary><div class="rules-explanation"><ul><li>«Взял» прибавляет сумму заказа, «Не взял» её списывает. За ноль очков выберите «Болт». Кнопка «Ввести очки» позволяет проверить заказ автоматически.</li><li>Тузовый марьяж даёт 200 очков. Выберите объявившего игрока в поле «4 туза», и приложение само добавит бонус к его взяткам. Всего за сдачу можно набрать до 600 очков.</li><li>Защитникам начисляются набранные очки вместе с марьяжами, округлённые по выбранному правилу. Ровно половина шага округляется вверх.</li><li>При попадании на бочку счёт остаётся на её пороге.</li><li>На бочке очки защитника заморожены. Если заказчик набрал меньше, чем нужно до цели, он падает с бочки. Например, с 880 нужно набрать минимум 120 и выполнить заказ на недостающую сумму или выше.</li><li>Роспись не меняет счётчики болтов. Вчетвером сдающий не получает очки, болты и попытки.</li><li>Ручная корректировка тоже учитывает бочку. Исправление старой сдачи пересчитывает всю историю.</li><li>Золотой кон и особые бонусы сдающему можно записать корректировкой.</li></ul></div></details></div><div class="modal-actions">${readOnly ? '<button type="button" class="button button-primary" data-action="close-modal">Понятно</button>' : '<button type="button" class="button button-quiet" data-action="reset-rules">Начальные</button><button type="submit" class="button button-primary">Применить правила</button>'}</div></form>`);
 }
 function saveRules() {
   const data = new FormData($('#rules-form'));
@@ -565,6 +691,8 @@ document.addEventListener('click', event => {
   else if (action === 'adjust') openRound(null, 'adjust');
   else if (action === 'edit-round') openRound(target.dataset.id);
   else if (action === 'round-details') showRoundDetails(target.dataset.id);
+  else if (action === 'bid-result') chooseContract(target.dataset.taken === 'yes');
+  else if (action === 'exact-contract') chooseContract(undefined);
   else if (action === 'toggle-bolt') toggleBolt(target.dataset.index);
   else if (action === 'round-type') { readRoundForm(); roundDraft.type = target.dataset.type; renderRoundForm(); dialogDirty = true; }
   else if (action === 'rules') openRules(currentGame().rules, target.dataset.readonly === 'true');
@@ -600,7 +728,8 @@ document.addEventListener('input', event => {
   if (modal.contains(event.target)) dialogDirty = true;
   if (event.target.closest('#round-form')) {
     readRoundForm();
-    if (event.target.name === 'contractor') document.querySelectorAll('[data-role-index]').forEach(node => { const index = Number(node.dataset.roleIndex); node.textContent = store.activeGame.players.length === 4 && roundDraft.dealer === index ? 'Сдаёт, пропускает' : index === roundDraft.contractor ? 'Заказчик' : 'Защитник'; });
+    if (event.target.name === 'contractor' && roundDraft.type === 'play') $('#player-fields').innerHTML = playerFields(store.activeGame);
+    if (event.target.name === 'points-' + roundDraft.contractor) roundDraft.exact = true;
     updateRoundPreview();
   }
 });

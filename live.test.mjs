@@ -338,6 +338,39 @@ test('зритель читает старые снимки и отклоняе�
   }
 });
 
+test('зритель видит быстрый результат, четыре туза и падение без вымышленного нуля', async t => {
+  const { requests } = relay(t);
+  const game = gameOfThree();
+  const host = await createHost();
+  const read = await createViewer(host.fragment);
+  game.rounds.push(
+    { id: 'start', type: 'adjust', adjustments: [880, 0, 0] },
+    { id: 'first', type: 'play', dealer: 0, contractor: 0, bid: 200, taken: false, points: [null, 30, 50], aces: 1, note: 'секрет' },
+    { id: 'second', type: 'play', dealer: 1, contractor: 2, bid: 250, taken: true, points: [30, 25, null], aces: 2 },
+  );
+  const expected = boardOf(game);
+  await host.send(expected);
+  const { board } = await read();
+  assert.ok(Buffer.byteLength(requests[0].body) <= 2000);
+  assert.deepEqual(board.scores, [790, 255, 300]);
+  assert.deepEqual(board.bolts, [0, 0, 0]);
+  assert.equal(board.rows.at(-1).round.taken, true);
+  assert.equal(board.rows.at(-1).round.aces, 2);
+  assert.equal(board.rows.at(-1).round.points, undefined);
+  const html = renderLedger(board, board, 'watch');
+  assert.match(html, /Не взял заказ · 200/);
+  assert.match(html, /Падение · −120/);
+  assert.match(html, /Взял заказ · 250/);
+  assert.equal(html.match(/Тузовый марьяж · \+200/g)?.length, 2);
+  assert.doesNotMatch(html, /секрет|Недобор · 0|Ходы закончились|Болт 1/);
+  for (const patch of [{ taken: 0 }, { aces: 4 }, { aces: 'текст' }]) {
+    const invalid = structuredClone(expected);
+    Object.assign(invalid.rows.at(-1).round, patch);
+    await host.send(invalid);
+    await assert.rejects(read(), /прочитать счёт/);
+  }
+});
+
 test('табло экранирует имена, показывает болты и сброс на 555 без кнопок редактирования', () => {
   const game = createGame(['<img src=x>', 'Саша', 'Дима'], { boltEvery: 1 });
   game.rounds.push(
